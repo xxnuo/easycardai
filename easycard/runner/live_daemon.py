@@ -131,7 +131,7 @@ class LiveBridgeDaemon:
             "use_ocr": True,
             "human_yield_seconds": 5.0,              # Yield N seconds ONLY after player explicitly clicks the game window
             "takeover_on_game_click_only": True,     # Normal Mac usage outside game never triggers takeover!
-            "background_click_mode": "auto",         # "auto" | "post_to_pid" | "cursor"
+            "background_click_mode": "cursor",       # "cursor" | "post_to_pid" | "auto"
             "humanize": True,
             "pacing": "natural",                     # "fast" | "natural" | "cautious"
             "multipoint_micro_ops": False,

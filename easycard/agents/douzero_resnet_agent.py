@@ -86,10 +86,12 @@ class DouZeroResNetAgent(BaseCardAgent):
 
     name = "douzero_resnet"
 
-    BID_THRESHOLDS = (0.20, 0.40, 0.50)  # (叫地主, 叫后被抢再一抢, 未叫跟抢)
-    LANDLORD_DOUBLE_THRESHOLDS = ((0.50, 0.40), (0.60, 0.50))
-    FARMER_DOUBLE_THRESHOLDS = (1.20, 1.00)
-    MINGPAI_THRESHOLD = 1.50
+    # Balanced high-winrate bidding thresholds (requires BOTH absolute strength AND Landlord EV >= Farmer EV)
+    BID_THRESHOLDS = (0.55, 0.72, 0.85)  # (叫地主, 叫后被抢再抢, 未叫跟抢)
+    BID_VS_FARMER_MARGINS = (-0.02, 0.05, 0.08)  # Minimum (bid_score - farmer_score) advantage required
+    LANDLORD_DOUBLE_THRESHOLDS = ((0.55, 0.42), (0.65, 0.52))
+    FARMER_DOUBLE_THRESHOLDS = (1.25, 1.05)
+    MINGPAI_THRESHOLD = 1.60
 
     def __init__(self, auto_repo_dir: str | Path = HLDDZ_AUTO_DIR, device: str = "cpu") -> None:
         self.repo_dir = Path(auto_repo_dir)
@@ -154,21 +156,39 @@ class DouZeroResNetAgent(BaseCardAgent):
         clean_hand = _sanitize_deck_subset(hand_cards)
         bid_score = self._eval_hand_net(self.bid_net, clean_hand)
         farmer_score = self._eval_hand_net(self.farmer_net, clean_hand)
+        advantage = bid_score - farmer_score
+
+        # Count top control cards (D, X, 2) to prevent calling Landlord with zero hard controls on scattered hands
+        ctrl_weight = (
+            2.0 * clean_hand.count("D")
+            + 1.6 * clean_hand.count("X")
+            + 1.0 * clean_hand.count("2")
+            + 0.35 * clean_hand.count("A")
+        )
+
         if not is_steal:
             thresh = self.BID_THRESHOLDS[0]
-            should = bid_score > thresh
-            reason = f"叫牌分 {bid_score:.3f} {'>' if should else '<='} 阈值 {thresh:.2f}"
+            min_adv = self.BID_VS_FARMER_MARGINS[0]
+            should = (bid_score >= thresh and advantage >= min_adv and ctrl_weight >= 2.2) or (bid_score >= 1.45)
+            reason = (
+                f"地主分 {bid_score:+.2f} vs 农民分 {farmer_score:+.2f} "
+                f"(差值 {advantage:+.2f} {'>=' if advantage >= min_adv else '<'} {min_adv:+.2f}, 控牌 {ctrl_weight:.1f})"
+            )
         else:
             idx = 1 if already_bid_once else 2
             thresh = self.BID_THRESHOLDS[idx]
-            should = bid_score > thresh
-            reason = f"抢地主分 {bid_score:.3f} {'>' if should else '<='} 阈值 {thresh:.2f}"
+            min_adv = self.BID_VS_FARMER_MARGINS[idx]
+            should = (bid_score >= thresh and advantage >= min_adv and ctrl_weight >= 2.8) or (bid_score >= 1.65)
+            reason = (
+                f"抢地主分 {bid_score:+.2f} vs 农民分 {farmer_score:+.2f} "
+                f"(差值 {advantage:+.2f} {'>=' if advantage >= min_adv else '<'} {min_adv:+.2f}, 控牌 {ctrl_weight:.1f})"
+            )
 
-        if bid_score >= 0.75:
+        if should and bid_score >= 1.25 and advantage >= 0.15:
             score_lvl = 3
-        elif bid_score >= 0.42:
+        elif should and bid_score >= 0.85:
             score_lvl = 2
-        elif bid_score > 0.20:
+        elif should:
             score_lvl = 1
         else:
             score_lvl = 0

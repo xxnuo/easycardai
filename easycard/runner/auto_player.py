@@ -53,7 +53,7 @@ class RunnerConfig:
     capture_max_width: int = 1360
     human_yield_seconds: float = 5.0           # Seconds to yield after player explicitly clicks the game window
     takeover_on_game_click_only: bool = True   # True = using Mac outside game never triggers false takeover!
-    background_click_mode: str = "auto"        # "auto" (probe postToPid -> fallback) | "post_to_pid" | "cursor"
+    background_click_mode: str = "cursor"      # "cursor" (reliable on macOS emulators) | "post_to_pid" | "auto"
     humanize: bool = True                      # Enable human thinking time, click interval jitter & 2D safe jitter
     pacing: str = "natural"                    # "fast" | "natural" | "cautious"
     multipoint_micro_ops: bool = False         # Disabled on single-pointer desktop to prevent double-tap deselection
@@ -77,6 +77,7 @@ class _RoundTracker:
     was_stolen: bool = False
     double_level: int = 0
     my_actions_count: int = 0
+    empty_hand_streak: int = 0
     played_by_seat: dict[str, str] = field(
         default_factory=lambda: {"landlord": "", "landlord_down": "", "landlord_up": ""}
     )
@@ -516,14 +517,24 @@ class HlddzAutomationRunner:
         hand_n = len(hand)
 
         if self._round.active:
+            if hand_n == 0:
+                self._round.empty_hand_streak += 1
+            else:
+                self._round.empty_hand_streak = 0
+
             outcome = "win" if ui_snap.has("win") else ("lose" if ui_snap.has("lose") else "")
+            has_end_button = any(
+                ui_snap.has(k) for k in ("quick_start", "continue", "start_game", "good", "reward")
+            )
+            # Require >= 6 consecutive zero-hand frames + explicit settlement UI so 0.5s bomb/airplane
+            # full-screen animations NEVER wipe mid-game memory (`played_by_seat` & `cards_left_by_seat`)!
             round_vanished = (
-                hand_n == 0
+                self._round.empty_hand_streak >= 6
                 and len(cards_snap.bottom_cards) == 0
-                and phase in ("lobby_or_settlement", "matching")
+                and (has_end_button or ui_snap.is_matching)
                 and (len(self._round.action_history) > 0 or self._round.already_bid)
             )
-            if outcome or round_vanished:
+            if (outcome and hand_n == 0) or round_vanished:
                 final_out = outcome or "unknown"
                 saved = self.recorder.finish_episode(outcome=final_out)
                 if saved:
@@ -870,6 +881,27 @@ class HlddzAutomationRunner:
 
         # --- Situation 6: Our Turn — Free Lead or Follow ---
         elif phase in ("my_turn_free", "my_turn_follow") and len(hand) >= 1:
+            # If follow turn just started and left neighbor has neither landed cards nor '不出', wait 180ms for fly-in animation!
+            if (
+                phase == "my_turn_follow"
+                and not cards_snap.left_played_str
+                and not ui_snap.has("pass_left")
+            ):
+                time.sleep(0.18)
+                frame, cards_snap, ui_snap, human_state, perceive_ms = self.perceive(surface, allow_ocr_cache=False)
+                hand = cards_snap.hand_str
+                phase = ui_snap.classify_phase(hand_count=len(cards_snap.hand_slots))
+                self._update_passive_round_state(surface, cards_snap, ui_snap, phase)
+                can_click, actuation_state = self._evaluate_actuation_gate(human_state, ui_snap)
+                if phase not in ("my_turn_free", "my_turn_follow") or not hand:
+                    telem = StepTelemetry(
+                        frame=frame, cards=cards_snap, ui=ui_snap, human=human_state,
+                        phase=phase, actuation_state=actuation_state,
+                        my_position=self._round.my_position, ai_recommendation="", perceive_ms=perceive_ms,
+                    )
+                    self.last_telemetry = telem
+                    return telem
+
             my_pos = self._round.my_position or self._infer_seat_from_snapshot(hand, ui_snap) or (
                 "landlord"
                 if (len(hand) > 17 or (phase == "my_turn_free" and len(self._round.action_history) == 0 and len(hand) == 20))

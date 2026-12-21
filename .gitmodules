@@ -22,3 +22,18 @@
 [submodule "thirdparty/doudizhu-C"]
 	path = thirdparty/doudizhu-C
 	url = https://github.com/qq456cvb/doudizhu-C
+[submodule "thirdparty/rlcard-guandan"]
+	path = thirdparty/rlcard-guandan
+	url = https://github.com/Choysang/rlcard-guandan
+[submodule "thirdparty/Danzero_plus"]
+	path = thirdparty/Danzero_plus
+	url = https://github.com/submit-paper/Danzero_plus
+[submodule "thirdparty/PerfectPaoCPP"]
+	path = thirdparty/PerfectPaoCPP
+	url = https://github.com/esrrhs/PerfectPaoCPP
+[submodule "thirdparty/Mortal"]
+	path = thirdparty/Mortal
+	url = https://github.com/Equim-chan/Mortal
+[submodule "thirdparty/REBEL"]
+	path = thirdparty/REBEL
+	url = https://github.com/facebookresearch/REBEL

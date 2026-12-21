@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+._*
+
+# Python & Virtual Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Local Training Outputs & Logs
+ckpts/
+checkpoints/
+runs/
+logs/
+wandb/
+dist/

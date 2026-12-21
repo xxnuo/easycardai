@@ -37,3 +37,18 @@
 [submodule "thirdparty/REBEL"]
 	path = thirdparty/REBEL
 	url = https://github.com/facebookresearch/REBEL
+[submodule "thirdparty/hanabi_sad"]
+	path = thirdparty/hanabi_sad
+	url = https://github.com/facebookresearch/hanabi_sad
+[submodule "thirdparty/dds"]
+	path = thirdparty/dds
+	url = https://github.com/dds-bridge/dds
+[submodule "thirdparty/shengji_plus"]
+	path = thirdparty/shengji_plus
+	url = https://github.com/themoon2000/shengji_plus
+[submodule "thirdparty/envpool"]
+	path = thirdparty/envpool
+	url = https://github.com/sail-sg/envpool
+[submodule "thirdparty/pufferlib"]
+	path = thirdparty/pufferlib
+	url = https://github.com/pufferai/pufferlib

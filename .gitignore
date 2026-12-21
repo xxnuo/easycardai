@@ -9,11 +9,16 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
+.pytest_cache/
 
-# Local Training Outputs & Logs
+# Compiled platform native binaries (auto-rebuilt on first run)
+easycard/platform/bin/
+
+# Local Training, Diagnostic Captures & Collected Real Trajectories
 ckpts/
 checkpoints/
 runs/
 logs/
 wandb/
 dist/
+data/

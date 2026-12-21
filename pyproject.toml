@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "easycardai"
+version = "0.1.0"
+description = "Cross-platform vision-based HLDDZ automation, pretrained DouZero-ResNet adapter, and online trajectory recorder for self-play loop training."
+readme = "README.md"
+requires-python = ">=3.11,<3.15"
+dependencies = [
+    "numpy>=1.26,<2.4",
+    "torch>=2.2",
+    "onnxruntime>=1.18",
+    "opencv-python-headless>=4.9",
+    "pillow>=10.2",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+easycard = "easycard.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["easycard*"]

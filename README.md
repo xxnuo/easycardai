@@ -1,86 +1,79 @@
-# EasyCardAI — 通用中国扑克（斗地主多模式 / 掼蛋 / 升级）AI 研究与训练工作区
+# EasyCardAI — 跨平台《欢乐斗地主》/ 掼蛋视觉对弈与自博弈循环训练底座
 
-本仓库（`easycardai`）以 **“零手工特征因果 Transformer (TinyLM) + Next-Token Prediction + DMC 自博弈”** 为主干，融合**确定化树搜索（PIMC/MCTS）、位运算极速残局求解（DDS）、合作博弈信念解码（SAD/Other-Play）、拆牌动态规划（DP/DLX）、DMC+PPO 两阶段精排、公共信念状态搜索（ReBeL）以及 C/C++/Rust 超高吞吐并行采样底座**。所有外部开源参考项目统一作为 **Git Submodule** 收纳在 `thirdparty/` 目录下（共 18 个），根目录留给自研核心代码，便于在 **M4 Mac** 与 **NVIDIA Jetson Thor (ARM64 + CUDA)** 多机之间同步开发与训练。
+`easycardai` 采用严格的**“平台抽象层（PAL）+ 平台无关核心层”**架构：
+- **平台层（`easycard/platform/`）**：目前 macOS 原生使用苹果官方 **`ScreenCaptureKit`**（无阴影后台单窗口高速截图）+ **`CoreGraphics` (`CGWindowListCopyWindowInfo` / `CGEvent`)** + **`AppKit`** + **`Vision` (`VNRecognizeTextRequest`)**；同时内置了跨平台 **`AndroidAdbPlatformAdapter`**（支持 Jetson Thor 上的 Redroid 云手机容器及真机 ADB），并预留了 Windows（Win32）和 Linux（X11/Wayland）适配器接口。
+- **平台无关核心层（`vision` / `agents` / `recorder` / `runner`）**：
+  - **视觉感知（`easycard/vision/`）**：基于纯 `onnxruntime` 运行《欢乐斗地主》预训练 **YOLOv11** 模型识别五区扑克牌、自动计算重叠手牌的安全点击窄条与**弹起（已选牌）状态**，配合自适应多尺度按钮模板匹配（兼容 Retina 2x 与不同窗口尺寸）。
+  - **可插拔决策引擎（`easycard/agents/`）**：开箱内置现成强模型 **`DouZeroResNetAgent`**（整合 `BidModel` 叫牌/抢地主网络、局前加倍评估网络与三座位 `DouZero-ResNet` 出牌权重），同时预留 `TinyLMCardAgent` 桩位，后续在 Jetson Thor 上训出自己的多模式模型后只需 `--agent tinylm --checkpoint ...` 即可热切换。
+  - **实盘轨迹回流（`easycard/recorder/`）**：每局自动在 `data/real_trajectories/hlddz_episodes.jsonl` 记录完整手牌、叫牌/加倍、每步候选 Q 值、对手真人出牌以及兼容 `FableDan / DanLM` 的原始 `token_stream`，直接用于后续**“90% 自博弈 + 10% 实盘真人数据”循环训练**。
 
-## 1. 多台电脑克隆与同步命令
+## 1. 本地《欢乐斗地主》实战三步测试（虚拟环境 `.venv` 已配好）
 
-由于 `thirdparty/` 下的项目以 Git Submodule 方式关联，在其他机器（如 Jetson Thor 集群节点）首次拉取时请带上 `--recurse-submodules`：
+首次运行前，请在 macOS **『系统设置 -> 隐私与安全性』** 中确认你当前使用的终端（Terminal / iTerm2 / Cursor / VS Code）已开启：
+1. **屏幕录制（Screen Recording）**：允许读取《欢乐斗地主》窗口标题与画面；
+2. **辅助功能（Accessibility）**：开启 `--mode auto` 全自动移动鼠标点牌时需要。
 
 ```bash
-# 首次完整克隆（自动拉取 thirdparty/ 下全部 18 个子仓库）
-gh repo clone xxnuo/easycardai -- --recurse-submodules
+cd ~/projects/easycardai
 
-# 如果已经克隆了主仓库但 thirdparty/ 子目录为空（或新增了子模块），补拉子仓库：
-git submodule update --init --recursive
+# 第一步：列出当前桌面所有窗口，确认自动识别到的《欢乐斗地主》窗口 ID
+.venv/bin/easycard list-surfaces
 
-# 日常多机同步拉取主仓库及子仓库位置/指针更新：
-git pull --recurse-submodules
+# 第二步：单帧抓拍诊断（不点鼠标，输出识别到的手牌/底牌/按钮及 AI 评分，并生成标注图）
+.venv/bin/easycard inspect --out runs/inspect_annotated.png
+# 如果有多个同名窗口，可指定具体窗口 ID 或标题关键词：
+# .venv/bin/easycard inspect --surface-id <ID> --out runs/inspect_annotated.png
+
+# 第三步 A（推荐先跑一局验证）：辅助观战 + 实时出牌推荐 + 真人牌谱采集（全程不接管鼠标）
+.venv/bin/easycard run --mode assist
+
+# 第三步 B：全自动对弈（自动开局/继续、自动叫抢地主、自动加倍、YOLO 弹起校验选牌出牌 + 采集牌谱）
+.venv/bin/easycard run --mode auto
 ```
 
-## 2. 目录结构
+## 2. 工程目录结构
 
 ```text
 easycardai/
-├── thirdparty/                   # 外部开源参考与基线子仓库（Git Submodules，共 18 个）
-│   │
-│   │  # --- 零特征序列建模 & 掼蛋/升级主力参考 ---
-│   ├── DanLM/                    # [序列建模+权重] 掼蛋评测 + 3 套预训练强权重（ckpts/）+ FastAPI 网页牌桌 UI
-│   ├── FableDan/                 # [序列建模+训练] 完整训练框架（Llama 风格 TinyLM + DMC + NTP + Oracle 信念头）
-│   ├── rlcard-guandan/           # [掼蛋环境+GUI] 完整双副牌/进贡/逢人配环境、PerfectDan 基线与 React 网页牌桌
-│   ├── Danzero_plus/             # [DMC+PPO 混合] 中科大 DanZero+：DMC Top-K 候选截断 + PPO 策略精排
-│   ├── shengji_plus/             # [升级/拖拉机 RL] 两副牌四人升级 PyTorch DMC 自博弈框架（含 118 万步预训练权重）
-│   │
-│   │  # --- 斗地主强化学习基线 ---
-│   ├── AlphaDou/                 # [完整规则 RL] 端到端含叫牌（Bidding + Cardplay）ResNet DMC 训练与基线
-│   ├── DouZero/                  # [经典 DMC] 快手 ICML 2021 纯 Python 斗地主环境与深度蒙特卡洛基线
-│   ├── PerfectDou/               # [完美信息蒸馏] 网易互娱 NeurIPS 2022 斗地主预训练模型与评测代码
-│   │
-│   │  # --- 异构搜索、组合拆牌与极速残局引擎 ---
-│   ├── Doudizhu-MCTS/            # [确定化树搜索] TianyiQ 纯 C++ 确定化 MCTS 叫分斗地主（Botzone 非 RL 第 1）
-│   ├── doudizhu/                 # [拆牌 DP+残局] justa-cai 最小手数拆牌 DFS/记忆化 DP + 记牌推断 + 残局求解
-│   ├── doudizhu-C/               # [动作解耦+DLX] 上交 AIIDE 2020 C++ Dancing Links 拆牌 + 组合 Q 学习 (CQL)
-│   ├── PerfectPaoCPP/            # [无基线自标尺] 纯 C++/LibTorch 跑得快：内置 PIMC + Max^N MCTS 锚点 + 蒸馏 PPO
-│   ├── dds/                      # [位运算残局鼻祖] 桥牌 C++ Double Dummy Solver：Bitboard + 置换表 + 等价相邻牌剪枝
-│   │
-│   │  # --- 跨界合作博弈理论标杆 ---
-│   ├── hanabi_sad/               # [队友默契配合] Meta FAIR Simplified Action Decoder & Other-Play 合作信念解码
-│   ├── REBEL/                    # [PBS+CFR 搜索] Meta FAIR 非完全信息版 AlphaZero：公共信念状态价值网络 + CFR
-│   │
-│   │  # --- 超高吞吐 C/C++/Rust 并行训练底座 ---
-│   ├── Mortal/                   # [Rust+PyTorch] 开源日麻霸主：Rust 高速状态机/回放池 + PyO3 零拷贝对接 PyTorch
-│   ├── envpool/                  # [C++ 向量化池] Sea AI Lab C++ 无锁线程池异步批处理强化学习环境引擎
-│   └── pufferlib/                # [C 多智能体加速] 纯 C 原生多智能体环境批处理封装与高速 PyTorch 训练底座
-│
+├── easycard/                     # 自研跨平台实战对弈与数据回流核心包
+│   ├── cards.py                  # 统一牌面 Token、DouZero 编码转换与合法牌型校验器
+│   ├── cli.py                    # 统一命令行入口 (list-surfaces / inspect / run)
+│   ├── platform/                 # 平台抽象层 (PAL) — 上层完全零平台耦合
+│   │   ├── base.py               # PlatformAdapter 抽象接口与 TargetSurface / Frame 契约
+│   │   ├── macos_bridge.swift    # 苹果官方 ScreenCaptureKit + CoreGraphics + Vision 原生实现
+│   │   ├── macos.py              # MacOSPlatformAdapter
+│   │   ├── android_adb.py        # AndroidAdbPlatformAdapter (适配真机与 Jetson Thor Redroid)
+│   │   ├── windows.py            # WindowsPlatformAdapter 扩展骨架
+│   │   └── linux.py              # LinuxPlatformAdapter 扩展骨架
+│   ├── vision/                   # 平台无关视觉感知层
+│   │   ├── yolo_cards.py         # ONNX Runtime YOLOv11 扑克检测、五区划分与手牌弹起/点击定位
+│   │   └── ui_detector.py        # 多尺度 Retina 自适应按钮匹配、系统 OCR 融合与可视化渲染
+│   ├── agents/                   # 可插拔 AI 决策层
+│   │   ├── base.py               # BaseCardAgent 统一叫牌/加倍/出牌契约
+│   │   ├── douzero_resnet_agent.py # 现成 DouZero-ResNet + BidModel 实战适配器
+│   │   └── custom_tinylm_hook.py # 自研 TinyLM / FableDan 循环训练权重接入点
+│   ├── recorder/                 # 实盘训练数据采集层
+│   │   └── trajectory_logger.py  # 实时输出 JSONL 对局轨迹与因果 Transformer token_stream
+│   └── runner/                   # 平台无关牌局状态机
+│       └── auto_player.py        # 大厅/弹窗 -> 叫抢地主 -> 加倍 -> 出牌闭环状态机
+├── tests/
+│   └── test_easycard_base.py     # 全链路单元测试 (.venv/bin/pytest -v)
+├── thirdparty/                   # 外部开源参考与预训练资产子仓库 (Git Submodules，共 20 个)
+│   ├── han-card-tracker/         # 提供《欢乐斗地主》YOLOv11 (11s768/11s960) 预训练识牌权重
+│   ├── DouZero_For_HLDDZ_FullAuto/ # 提供 DouZero-ResNet / BidModel 预训练权重与按钮模板库
+│   ├── DanLM/                    # 零手工特征 TinyLM 评测、3 套掼蛋强权重与网页 UI
+│   ├── FableDan/                 # Llama 风格 TinyLM + DMC + NTP + Oracle Belief 完整训练框架
+│   └── ... (其余 16 个强化学习、树搜索、位运算残局求解与高吞吐采样参考库)
 └── papers/                       # 奠基论文 PDF
-    ├── 2106.06135_DouZero_ICML2021.pdf
-    └── 2203.16406_PerfectDou_NeurIPS2022.pdf
 ```
 
-## 3. 快速上手命令
+## 3. 多台电脑克隆与同步命令
 
-### 在 M4 Mac 上体验现成最强开源权重（DanLM Web UI）
 ```bash
-cd ~/projects/easycardai/thirdparty/DanLM
-python3 -m venv .venv && source .venv/bin/activate
-pip install torch numpy onnxruntime fastapi uvicorn
+# 首次完整克隆（自动拉取 thirdparty/ 下全部 20 个子仓库）
+gh repo clone xxnuo/easycardai -- --recurse-submodules
 
-# 启动网页牌桌（支持选 DanLM V1 / DanZero V1T 对战并看 AI 实时 Q 值提示）
-PYTHONPATH=. python ui/server.py
-```
-
-### 在 M4 Mac / Jetson Thor 上跑通 FableDan 参考训练管线
-```bash
-cd ~/projects/easycardai/thirdparty/FableDan
-python3 -m venv .venv && source .venv/bin/activate
-pip install torch numpy
-
-# 1. 跑全套规则、编码与自博弈回路冒烟测试
-python tests/test_all.py
-
-# 2. 单卡 GPU 启动高速自博弈训练
-python -m fabledan.train_fast --out ckpts/run1 --actors 16
-
-# 3. 多卡 / Jetson Thor 双设备拆分（一张跑批量推理采样，一张跑梯度更新）
-python -m fabledan.train_fast --out ckpts/run1 --actors 24 \
-    --infer-device cuda:0 --device cuda:1
+# 补拉新增的子模块与日常同步：
+git pull --recurse-submodules
+git submodule update --init --recursive
 ```

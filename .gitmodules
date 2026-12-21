@@ -52,3 +52,9 @@
 [submodule "thirdparty/pufferlib"]
 	path = thirdparty/pufferlib
 	url = https://github.com/pufferai/pufferlib
+[submodule "thirdparty/han-card-tracker"]
+	path = thirdparty/han-card-tracker
+	url = https://github.com/hey-three/han-card-tracker
+[submodule "thirdparty/DouZero_For_HLDDZ_FullAuto"]
+	path = thirdparty/DouZero_For_HLDDZ_FullAuto
+	url = https://github.com/Vincentzyx/DouZero_For_HLDDZ_FullAuto

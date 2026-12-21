@@ -134,7 +134,7 @@ class LiveBridgeDaemon:
             "background_click_mode": "auto",         # "auto" | "post_to_pid" | "cursor"
             "humanize": True,
             "pacing": "natural",                     # "fast" | "natural" | "cautious"
-            "multipoint_micro_ops": True,
+            "multipoint_micro_ops": False,
             "continuous_games": True,
             "auto_cancel_tuoguan": True,
             "reload": False,
@@ -197,7 +197,7 @@ class LiveBridgeDaemon:
             runner.cfg.background_click_mode = str(self._control.get("background_click_mode", "auto"))
             runner.cfg.humanize = bool(self._control.get("humanize", True))
             runner.cfg.pacing = str(self._control.get("pacing", "natural"))
-            runner.cfg.multipoint_micro_ops = bool(self._control.get("multipoint_micro_ops", True))
+            runner.cfg.multipoint_micro_ops = bool(self._control.get("multipoint_micro_ops", False))
             runner.cfg.continuous_games = bool(self._control.get("continuous_games", True))
             runner.cfg.auto_cancel_tuoguan = bool(self._control.get("auto_cancel_tuoguan", True))
             runner.sync_humanizer_config()
@@ -271,7 +271,7 @@ class LiveBridgeDaemon:
                     background_click_mode=str(ctrl.get("background_click_mode", "auto")),
                     humanize=bool(ctrl.get("humanize", True)),
                     pacing=str(ctrl.get("pacing", "natural")),
-                    multipoint_micro_ops=bool(ctrl.get("multipoint_micro_ops", True)),
+                    multipoint_micro_ops=bool(ctrl.get("multipoint_micro_ops", False)),
                     continuous_games=bool(ctrl.get("continuous_games", True)),
                     auto_cancel_tuoguan=bool(ctrl.get("auto_cancel_tuoguan", True)),
                 )

@@ -359,12 +359,16 @@ class YoloCardDetector:
             filtered.extend(items)
         filtered.sort(key=lambda c: c.bbox[0])
 
-        y1_vals = [c.bbox[1] for c in filtered]
-        max_y1 = max(y1_vals)
-        med_h = median(c.height for c in filtered)
-        pop_threshold = max(0.011, min(0.019, 0.19 * med_h))
+        # Anchor baseline rail & median glyph height on standard non-joker cards (3..2) when available,
+        # because vertical 'JOKER' glyphs (X/D) are taller and offset vertically (e.g. in endgame 'DXAJ')
+        non_jokers = [c for c in filtered if c.card not in ("X", "D")]
+        ref_cards = non_jokers if non_jokers else filtered
+        ref_y1_vals = [c.bbox[1] for c in ref_cards]
+        max_y1 = max(ref_y1_vals)
+        med_h = median(c.height for c in ref_cards)
+        pop_threshold = max(0.011, min(0.018, 0.18 * med_h))
 
-        lower_cluster = [y for y in y1_vals if (max_y1 - y) <= 0.0085]
+        lower_cluster = [y for y in ref_y1_vals if (max_y1 - y) <= 0.0085]
         candidate_rail = float(median(lower_cluster))
 
         if (

@@ -32,7 +32,7 @@ PACING_MULTIPLIERS: dict[str, float] = {
 class HumanizerConfig:
     enabled: bool = True
     pacing: str = "natural"                 # "fast" | "natural" | "cautious"
-    enable_multipoint_micro_ops: bool = True
+    enable_multipoint_micro_ops: bool = False
     box_inset_x: float = 0.24
     box_inset_y: float = 0.25
 

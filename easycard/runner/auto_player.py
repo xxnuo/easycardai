@@ -54,9 +54,9 @@ class RunnerConfig:
     human_yield_seconds: float = 5.0           # Seconds to yield after player explicitly clicks the game window
     takeover_on_game_click_only: bool = True   # True = using Mac outside game never triggers false takeover!
     background_click_mode: str = "auto"        # "auto" (probe postToPid -> fallback) | "post_to_pid" | "cursor"
-    humanize: bool = True                      # Enable human thinking time, multi-point cadence & 2D jitter
+    humanize: bool = True                      # Enable human thinking time, click interval jitter & 2D safe jitter
     pacing: str = "natural"                    # "fast" | "natural" | "cautious"
-    multipoint_micro_ops: bool = True          # Occasional human hesitation/adjustment multi-point taps
+    multipoint_micro_ops: bool = False         # Disabled on single-pointer desktop to prevent double-tap deselection
     continuous_games: bool = True
     auto_cancel_tuoguan: bool = True
     save_debug_dir: Path | None = None
@@ -532,8 +532,12 @@ class HlddzAutomationRunner:
                 return
 
         prev_n = len(self._round.last_stable_hand)
-        if hand_n >= 12 and (not self._round.active or (prev_n > 0 and hand_n >= prev_n + 4 and hand_n >= 17)):
-            if self._round.active and prev_n > 0 and hand_n >= prev_n + 4:
+        started_new_deal = (
+            not self._round.active
+            or (len(self._round.action_history) >= 2 and prev_n > 0 and hand_n >= prev_n + 4 and hand_n >= 16)
+        )
+        if hand_n >= 12 and started_new_deal:
+            if self._round.active and len(self._round.action_history) >= 2:
                 self.recorder.finish_episode(outcome="unknown")
             self._round = _RoundTracker(active=True, initial_hand=hand, last_stable_hand=hand)
             self.recorder.begin_episode(
@@ -995,25 +999,9 @@ class HlddzAutomationRunner:
                 return
             decision_cards = hand_before[-1]
 
-        # 3. Optional Human Multi-Point Hesitation Micro-Operation (~11% on mid-game hands):
-        #    Tap one non-target card as if considering an alternative, pause 180ms, then deselect/switch cleanly!
+        # 3. Clean Single-Pointer Sequential Card Selection (no synthetic hesitation double-taps!)
         want = Counter(decision_cards)
         cur_slots = cards_snap.hand_slots
-        if self.humanizer.should_do_hesitation_retap(len(cur_slots), len(decision_cards)):
-            distractors = [s for s in cur_slots if not s.is_selected and want[s.card] == 0]
-            if distractors:
-                d_slot = distractors[len(distractors) // 2]
-                dx, dy = self.humanizer.sample_card_point(d_slot)
-                if not self._dispatch_humanized_click(surface, dx, dy, human_state=human_state, restore_cursor=False):
-                    return
-                if not self._sleep_interruptible(surface, self.humanizer.hesitation_pause()):
-                    return
-                dx2, dy2 = self.humanizer.sample_card_point(d_slot)
-                if not self._dispatch_humanized_click(surface, dx2, dy2, human_state=human_state, restore_cursor=False):
-                    return
-                time.sleep(0.08)
-
-        # 4. Multi-Point Card Selection with L->R / R->L scan variation & accelerating Fitts's-Law cadence
         scan_reverse = self.humanizer.choose_card_scan_reverse()
 
         for attempt in range(2):
@@ -1046,7 +1034,6 @@ class HlddzAutomationRunner:
                     gap_s = self.humanizer.inter_card_delay(prev_x, cx, step_index=idx)
                     if not self._sleep_interruptible(surface, gap_s):
                         return
-                # Keep cursor inside hand during multi-card taps (`restore_cursor=False`) so path flows continuously!
                 probe_img = frame.bgr_image if (idx == 0 and attempt == 0) else None
                 if not self._dispatch_humanized_click(
                     surface,
@@ -1060,13 +1047,27 @@ class HlddzAutomationRunner:
                     return
                 prev_x = cx
 
-            time.sleep(self.humanizer.pre_submit_delay(len(to_toggle)))
-            _, verify_cards, _, verify_human, _ = self.perceive(surface, with_ocr=False)
+            # Wait at least 0.22s so the mobile card pop-up tween animation finishes completely before verifying!
+            settle_s = max(0.22, self.humanizer.pre_submit_delay(len(to_toggle)))
+            time.sleep(settle_s)
+            v_frame, verify_cards, _, verify_human, _ = self.perceive(surface, with_ocr=False)
             if self._is_player_taking_over(verify_human):
                 return
             human_state = verify_human
             cur_slots = verify_cards.hand_slots
+
+            # Guard against double-clicking a card back down:
+            # 1) If YOLO pop-up matches `want`, selection succeeded!
             if Counter(s.card for s in cur_slots if s.is_selected) == want:
+                break
+            # 2) If we started from 0 selected cards for a 1-card play (e.g. 'A' in 'DXAJ') and the '出牌' pill
+            #    already turned bright yellow/orange, the client ALREADY accepted 'A' — NEVER click 'A' a second time!
+            play_box = ui_snap.get("play_card").bbox if ui_snap.get("play_card") else (0.615, 0.52, 0.735, 0.61)
+            if (
+                len(decision_cards) == 1
+                and currently_selected == Counter()
+                and self.ui_detector._check_pill_enabled_hsv(v_frame.bgr_image, play_box)
+            ):
                 break
 
         # 5. Click "出牌" with jittered button interior point & restore cursor back if user was outside!

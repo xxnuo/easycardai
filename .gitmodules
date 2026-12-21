@@ -1,15 +1,15 @@
 [submodule "DanLM"]
-	path = DanLM
+	path = thirdparty/DanLM
 	url = https://github.com/dashidhy/DanLM.git
 [submodule "FableDan"]
-	path = FableDan
+	path = thirdparty/FableDan
 	url = https://github.com/lrx0716/FableDan.git
 [submodule "references/AlphaDou"]
-	path = references/AlphaDou
+	path = thirdparty/AlphaDou
 	url = https://github.com/RuBP17/AlphaDou.git
 [submodule "references/DouZero"]
-	path = references/DouZero
+	path = thirdparty/DouZero
 	url = https://github.com/kwai/DouZero.git
 [submodule "references/PerfectDou"]
-	path = references/PerfectDou
+	path = thirdparty/PerfectDou
 	url = https://github.com/Netease-Games-AI-Lab-Guangzhou/PerfectDou.git

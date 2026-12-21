@@ -13,3 +13,12 @@
 [submodule "references/PerfectDou"]
 	path = thirdparty/PerfectDou
 	url = https://github.com/Netease-Games-AI-Lab-Guangzhou/PerfectDou.git
+[submodule "thirdparty/Doudizhu-MCTS"]
+	path = thirdparty/Doudizhu-MCTS
+	url = https://github.com/TianyiQ/Doudizhu-MCTS
+[submodule "thirdparty/doudizhu"]
+	path = thirdparty/doudizhu
+	url = https://github.com/justa-cai/doudizhu
+[submodule "thirdparty/doudizhu-C"]
+	path = thirdparty/doudizhu-C
+	url = https://github.com/qq456cvb/doudizhu-C

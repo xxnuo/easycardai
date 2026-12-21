@@ -327,26 +327,41 @@ class YoloCardDetector:
                 play_pool.append(d)
 
         snap.bottom_cards = self._select_bottom_triplet(bottom_pool)
-        slots, rail_y1 = self._build_hand_slots_with_rail(raw_hand, self._tracked_unselected_y1)
+        slots, rail_y1, should_update_rail = self._build_hand_slots_and_rail_state(
+            raw_hand, self._tracked_unselected_y1
+        )
         snap.hand_slots = slots
         snap.unselected_rail_y1 = rail_y1
-        if rail_y1 is not None and len(slots) >= 6:
+        if should_update_rail and rail_y1 is not None:
             self._tracked_unselected_y1 = rail_y1
         self._partition_played_zones(play_pool, snap)
         return snap
+
+    def reset_rail_tracking(self) -> None:
+        """Reset cached unselected baseline rail (e.g. when window geometry changes)."""
+        self._tracked_unselected_y1 = None
 
     @classmethod
     def _build_hand_slots(cls, raw_hand: Sequence[DetectedCard]) -> list[HandCardSlot]:
         slots, _ = cls._build_hand_slots_with_rail(raw_hand, known_rail_y1=None)
         return slots
 
-    @staticmethod
+    @classmethod
     def _build_hand_slots_with_rail(
+        cls,
         raw_hand: Sequence[DetectedCard],
         known_rail_y1: float | None = None,
     ) -> tuple[list[HandCardSlot], float | None]:
+        slots, baseline_y1, _ = cls._build_hand_slots_and_rail_state(raw_hand, known_rail_y1=known_rail_y1)
+        return slots, baseline_y1
+
+    @staticmethod
+    def _build_hand_slots_and_rail_state(
+        raw_hand: Sequence[DetectedCard],
+        known_rail_y1: float | None = None,
+    ) -> tuple[list[HandCardSlot], float | None, bool]:
         if not raw_hand:
-            return [], known_rail_y1
+            return [], known_rail_y1, False
         ordered = sorted(raw_hand, key=lambda c: c.bbox[0])
         rank_buckets: dict[str, list[DetectedCard]] = {}
         for c in ordered:
@@ -360,45 +375,59 @@ class YoloCardDetector:
         filtered.sort(key=lambda c: c.bbox[0])
 
         # Anchor baseline rail & median glyph height on standard non-joker cards (3..2) when available,
-        # because vertical 'JOKER' glyphs (X/D) are taller and offset vertically (e.g. in endgame 'DXAJ')
+        # because vertical 'JOKER' glyphs (X/D) are taller and slightly offset vertically.
         non_jokers = [c for c in filtered if c.card not in ("X", "D")]
         ref_cards = non_jokers if non_jokers else filtered
         ref_y1_vals = [c.bbox[1] for c in ref_cards]
         max_y1 = max(ref_y1_vals)
+        min_y1 = min(ref_y1_vals)
         med_h = median(c.height for c in ref_cards)
         pop_threshold = max(0.011, min(0.018, 0.18 * med_h))
 
         lower_cluster = [y for y in ref_y1_vals if (max_y1 - y) <= 0.0085]
         candidate_rail = float(median(lower_cluster))
+        has_two_tiers = (max_y1 - min_y1) >= pop_threshold
 
+        # Works for ANY hand size (1..20): if all non-joker reference cards popped up simultaneously
+        # (e.g. smart-select popped an entire 8-card straight or all non-jokers next to DX),
+        # keep `known_rail_y1` and do NOT overwrite `_tracked_unselected_y1` with the popped row!
         if (
-            known_rail_y1 is not None
-            and len(filtered) <= 5
+            not has_two_tiers
+            and known_rail_y1 is not None
             and (known_rail_y1 - candidate_rail) >= pop_threshold
             and abs(known_rail_y1 - candidate_rail) < 0.055
         ):
             baseline_y1 = known_rail_y1
+            should_update_rail = False
         else:
             baseline_y1 = candidate_rail
+            should_update_rail = bool(non_jokers) and (
+                has_two_tiers or len(non_jokers) >= 4 or known_rail_y1 is None
+            )
 
         slots: list[HandCardSlot] = []
         n = len(filtered)
         for i, c in enumerate(filtered):
-            is_popped = (baseline_y1 - c.bbox[1]) >= pop_threshold
+            # Tall vertical JOKER boxes (X/D) start ~0.006 lower on the card face than standard rank digits
+            joker_offset = 0.006 if (c.card in ("X", "D") and non_jokers and c.height > 1.25 * med_h) else 0.0
+            is_popped = ((baseline_y1 + joker_offset) - c.bbox[1]) >= pop_threshold
             if i + 1 < n:
-                next_x1 = filtered[i + 1].bbox[0]
-                exposed_right = min(c.bbox[2], max(c.bbox[0] + 0.009, next_x1 - 0.0025))
-                click_x = 0.5 * (c.bbox[0] + exposed_right)
+                next_c = filtered[i + 1]
+                # Subtract next card's left white border margin (~22% of glyph width, >=0.0055) + clearance
+                # so horizontal jitter never crosses onto the overlapping right neighbor card!
+                next_border_margin = max(0.0055, 0.22 * next_c.width) + 0.0015
+                exposed_right = min(c.bbox[2], max(c.bbox[0] + 0.0065, next_c.bbox[0] - next_border_margin))
                 strip_w = max(0.002, exposed_right - c.bbox[0])
-                sx1 = c.bbox[0] + 0.20 * strip_w
-                sx2 = exposed_right - 0.20 * strip_w
+                click_x = c.bbox[0] + 0.42 * strip_w
+                sx1 = c.bbox[0] + 0.15 * strip_w
+                sx2 = exposed_right - 0.18 * strip_w
             else:
                 click_x = c.cx
                 sx1 = c.bbox[0] + 0.22 * c.width
                 sx2 = c.bbox[2] - 0.22 * c.width
-            click_y = min(0.89, c.bbox[1] + max(0.042, 0.95 * c.height))
-            sy1 = max(c.bbox[1] + 0.012, click_y - 0.026)
-            sy2 = min(0.90, click_y + 0.036)
+            click_y = min(0.885, c.bbox[1] + max(0.040, 0.90 * c.height))
+            sy1 = max(c.bbox[1] + 0.012, click_y - 0.024)
+            sy2 = min(0.895, click_y + 0.032)
             slots.append(
                 HandCardSlot(
                     card=c.card,
@@ -408,7 +437,7 @@ class YoloCardDetector:
                     safe_box=(min(sx1, sx2), min(sy1, sy2), max(sx1, sx2), max(sy1, sy2)),
                 )
             )
-        return slots, baseline_y1
+        return slots, baseline_y1, should_update_rail
 
     @staticmethod
     def _partition_played_zones(play_pool: Sequence[DetectedCard], snap: TableCardSnapshot) -> None:

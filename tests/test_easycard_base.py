@@ -309,3 +309,182 @@ def test_recorder_and_macos_bridge_binary(tmp_path: Path) -> None:
         assert mac.bin_path.is_file()
     finally:
         mac.close()
+
+
+def test_all_popped_straight_rail_retention_and_joker_offset() -> None:
+    """Ensures >5 cards all auto-popped at once (or all non-jokers next to DX) retain baseline `known_rail_y1`."""
+    # 1. All 8 remaining cards 'KQJT9876' auto-popped simultaneously (y1=0.623 vs baseline 0.645)
+    raw_all_8 = [
+        DetectedCard(r, r, 0.96, (0.25 + i * 0.032, 0.623, 0.282 + i * 0.032, 0.705))
+        for i, r in enumerate("KQJT9876")
+    ]
+    slots_8, rail_8, update_8 = YoloCardDetector._build_hand_slots_and_rail_state(raw_all_8, known_rail_y1=0.645)
+    assert rail_8 == 0.645
+    assert update_8 is False
+    assert "".join(s.card for s in slots_8 if s.is_selected) == "KQJT9876"
+
+    # 2. 'DX' unpopped (tall JOKER y1=0.655, h=0.125) while ALL 9 non-jokers 'KQJT98765' auto-popped (y1=0.623)
+    raw_dx_plus_9 = [
+        DetectedCard("D", "JOKER", 0.97, (0.18, 0.655, 0.212, 0.780)),
+        DetectedCard("X", "joker", 0.97, (0.212, 0.655, 0.244, 0.780)),
+    ] + [
+        DetectedCard(r, r, 0.96, (0.244 + i * 0.032, 0.623, 0.276 + i * 0.032, 0.705))
+        for i, r in enumerate("KQJT98765")
+    ]
+    slots_11, rail_11, update_11 = YoloCardDetector._build_hand_slots_and_rail_state(
+        raw_dx_plus_9, known_rail_y1=0.645
+    )
+    assert rail_11 == 0.645
+    assert update_11 is False
+    assert "".join(s.card for s in slots_11 if s.is_selected) == "KQJT98765"
+
+    # 3. Rocket 'DX' popped upward (y1=0.633, h=0.125) alongside flat '55' (y1=0.645, h=0.082)
+    raw_rocket = [
+        DetectedCard("D", "JOKER", 0.97, (0.35, 0.633, 0.382, 0.758)),
+        DetectedCard("X", "joker", 0.97, (0.382, 0.633, 0.414, 0.758)),
+        DetectedCard("5", "five", 0.96, (0.414, 0.645, 0.446, 0.727)),
+        DetectedCard("5", "five", 0.96, (0.446, 0.645, 0.478, 0.727)),
+    ]
+    slots_rk, _ = YoloCardDetector._build_hand_slots_with_rail(raw_rocket, known_rail_y1=0.645)
+    assert "".join(s.card for s in slots_rk if s.is_selected) == "DX"
+
+
+def test_closed_loop_smart_popup_next_card_and_overpop_straight(tmp_path: Path) -> None:
+    """Simulates HLDDZ client auto-popping the next consecutive card OR over-popping a maximal straight."""
+    canvas = np.full((846, 1476, 3), (140, 100, 40), dtype=np.uint8)
+    our_turn_ocr = [
+        OcrSpan("地主", 0.96, (0.01, 0.80, 0.05, 0.86)),
+        OcrSpan("出牌", 0.99, (0.45, 0.52, 0.57, 0.61)),
+    ]
+
+    class SmartPopupTableMock(MockSurfaceAdapter):
+        def __init__(self, ranks: list[str], mode: str) -> None:
+            super().__init__(
+                canvas,
+                ocr_spans=our_turn_ocr,
+                human_state=HumanInputState(idle_seconds=30.0, game_click_idle_seconds=30.0, frontmost_is_target=True),
+            )
+            self.ranks = list(ranks)
+            self.selected = [False] * len(ranks)
+            self.mode = mode  # "pop_next_one" | "overpop_all_straight"
+            self.submitted_selection: str | None = None
+
+        def current_slots(self) -> list[HandCardSlot]:
+            raw = [
+                DetectedCard(
+                    r,
+                    r,
+                    0.96,
+                    (
+                        0.20 + i * 0.032,
+                        0.623 if self.selected[i] else 0.645,
+                        0.236 + i * 0.032,
+                        0.705 if self.selected[i] else 0.727,
+                    ),
+                )
+                for i, r in enumerate(self.ranks)
+            ]
+            slots, _ = YoloCardDetector._build_hand_slots_with_rail(raw, known_rail_y1=0.645)
+            return slots
+
+        def click_normalized(self, surface, norm_x, norm_y, **kwargs):
+            sx, sy = super().click_normalized(surface, norm_x, norm_y, **kwargs)
+            # Check if '出牌' button (0.45..0.57, 0.52..0.61) was clicked
+            if 0.43 <= norm_x <= 0.60 and 0.50 <= norm_y <= 0.63:
+                self.submitted_selection = "".join(r for r, sel in zip(self.ranks, self.selected) if sel)
+                return sx, sy
+            # Otherwise find which card slot's exposed strip contains norm_x
+            slots = self.current_slots()
+            best_idx = min(range(len(slots)), key=lambda i: abs(slots[i].click_xy[0] - norm_x))
+            was_sel = self.selected[best_idx]
+            self.selected[best_idx] = not was_sel
+
+            # Simulate HLDDZ client's upward smart auto-popup (`智能选牌`):
+            if not was_sel:
+                popped_ranks = {r for r, s in zip(self.ranks, self.selected) if s and r != "2"}
+                if self.mode == "pop_next_one" and len(popped_ranks) >= 2:
+                    # Auto-pop the very next consecutive card not yet popped (skipping duplicate ranks!)
+                    straight_order = "AKQJT9876543"
+                    for i, r in enumerate(self.ranks):
+                        if r in straight_order and r not in popped_ranks:
+                            pos = straight_order.index(r)
+                            if (pos > 0 and straight_order[pos - 1] in popped_ranks) or (
+                                pos + 1 < len(straight_order) and straight_order[pos + 1] in popped_ranks
+                            ):
+                                self.selected[i] = True
+                                popped_ranks.add(r)
+                                break
+                elif self.mode == "overpop_all_straight" and len(popped_ranks) == 2:
+                    # Auto-pop the maximal straight (one copy of every consecutive rank in hand!)
+                    seen_r: set[str] = set()
+                    for i, r in enumerate(self.ranks):
+                        if r != "2" and r not in seen_r:
+                            self.selected[i] = True
+                            seen_r.add(r)
+            return sx, sy
+
+    class LiveSlotDetector(YoloCardDetector):
+        def __init__(self, table: SmartPopupTableMock) -> None:
+            self.table = table
+
+        def analyze_table(self, bgr_image: np.ndarray) -> TableCardSnapshot:
+            return TableCardSnapshot(hand_slots=self.table.current_slots(), inference_ms=5.0)
+
+    # Sub-test A: Episode #21 reproduction ('2 K Q J T T 9 8 7' with duplicate 'T', client pops next card on each tap)
+    table_a = SmartPopupTableMock(list("2KQJTT987"), mode="pop_next_one")
+    runner_a = HlddzAutomationRunner(
+        platform=table_a,
+        card_detector=LiveSlotDetector(table_a),
+        ui_detector=HlddzUiDetector(),
+        agent=create_agent("douzero_resnet", device="cpu"),
+        recorder=TrajectoryRecorder(output_jsonl=tmp_path / "smart_a.jsonl"),
+        config=RunnerConfig(mode="auto", humanize=False),
+    )
+    surface_a = table_a.list_surfaces()[0]
+    frame_a, cs_a, ui_a, h_a, _ = runner_a.perceive(surface_a)
+    runner_a._execute_play_action_humanized(
+        surface=surface_a,
+        frame=frame_a,
+        human_state=h_a,
+        my_pos="landlord",
+        hand_before="2KQJTT987",
+        cards_snap=cs_a,
+        ui_snap=ui_a,
+        phase="my_turn_free",
+        decision_cards="KQJT987",
+        decision_score=1.1,
+        top_candidates=[("KQJT987", 1.1)],
+        rival_valid=True,
+    )
+    assert table_a.submitted_selection == "KQJT987"
+    assert is_valid_doudizhu_move(table_a.submitted_selection)
+
+    # Sub-test B: Client over-pops 9-card straight 'KQJT98765' when AI only wants 5-card 'JT987'
+    table_b = SmartPopupTableMock(list("KQJT98765"), mode="overpop_all_straight")
+    runner_b = HlddzAutomationRunner(
+        platform=table_b,
+        card_detector=LiveSlotDetector(table_b),
+        ui_detector=HlddzUiDetector(),
+        agent=create_agent("douzero_resnet", device="cpu"),
+        recorder=TrajectoryRecorder(output_jsonl=tmp_path / "smart_b.jsonl"),
+        config=RunnerConfig(mode="auto", humanize=False),
+    )
+    surface_b = table_b.list_surfaces()[0]
+    frame_b, cs_b, ui_b, h_b, _ = runner_b.perceive(surface_b)
+    runner_b._execute_play_action_humanized(
+        surface=surface_b,
+        frame=frame_b,
+        human_state=h_b,
+        my_pos="landlord",
+        hand_before="KQJT98765",
+        cards_snap=cs_b,
+        ui_snap=ui_b,
+        phase="my_turn_free",
+        decision_cards="JT987",
+        decision_score=1.0,
+        top_candidates=[("JT987", 1.0)],
+        rival_valid=True,
+    )
+    assert table_b.submitted_selection == "JT987"
+    assert is_valid_doudizhu_move(table_b.submitted_selection)
+

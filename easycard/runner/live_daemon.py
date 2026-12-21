@@ -194,7 +194,7 @@ class LiveBridgeDaemon:
             runner.cfg.use_system_ocr = bool(self._control.get("use_ocr", True))
             runner.cfg.human_yield_seconds = float(self._control.get("human_yield_seconds", 5.0))
             runner.cfg.takeover_on_game_click_only = bool(self._control.get("takeover_on_game_click_only", True))
-            runner.cfg.background_click_mode = str(self._control.get("background_click_mode", "auto"))
+            runner.cfg.background_click_mode = str(self._control.get("background_click_mode", "cursor"))
             runner.cfg.humanize = bool(self._control.get("humanize", True))
             runner.cfg.pacing = str(self._control.get("pacing", "natural"))
             runner.cfg.multipoint_micro_ops = bool(self._control.get("multipoint_micro_ops", False))
@@ -212,7 +212,7 @@ class LiveBridgeDaemon:
 
     def run(self) -> int:
         print("=" * 74)
-        print("  EasyCardAI v2.5 —《欢乐斗地主》拟人微操对弈 & 仅点游戏窗无感接管守护进程")
+        print("  EasyCardAI v2.6 —《欢乐斗地主》闭环防智能跳牌选牌 & 仅点游戏窗无感接管守护进程")
         print("=" * 74)
 
         perms = self.adapter.ensure_permissions(prompt=True)
@@ -268,7 +268,7 @@ class LiveBridgeDaemon:
                     use_system_ocr=bool(ctrl.get("use_ocr", True)),
                     human_yield_seconds=float(ctrl.get("human_yield_seconds", 5.0)),
                     takeover_on_game_click_only=bool(ctrl.get("takeover_on_game_click_only", True)),
-                    background_click_mode=str(ctrl.get("background_click_mode", "auto")),
+                    background_click_mode=str(ctrl.get("background_click_mode", "cursor")),
                     humanize=bool(ctrl.get("humanize", True)),
                     pacing=str(ctrl.get("pacing", "natural")),
                     multipoint_micro_ops=bool(ctrl.get("multipoint_micro_ops", False)),
@@ -349,7 +349,7 @@ class LiveBridgeDaemon:
             self.status_file,
             {
                 "state": "running",
-                "version": "2.5",
+                "version": "2.6",
                 "mode": runner.cfg.mode,
                 "pacing": runner.cfg.pacing,
                 "actuation_state": telem.actuation_state,

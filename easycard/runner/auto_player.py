@@ -963,6 +963,191 @@ class HlddzAutomationRunner:
         self.last_telemetry = telem
         return telem
 
+    @staticmethod
+    def _index_hand_slots(slots: list[HandCardSlot]) -> list[tuple[tuple[str, int], HandCardSlot]]:
+        """Assign each physical card slot a stable `(rank, copy_index_left_to_right)` identity."""
+        counts: dict[str, int] = {}
+        out: list[tuple[tuple[str, int], HandCardSlot]] = []
+        for s in slots:
+            idx = counts.get(s.card, 0)
+            counts[s.card] = idx + 1
+            out.append(((s.card, idx), s))
+        return out
+
+    def _select_cards_closed_loop(
+        self,
+        surface: TargetSurface,
+        initial_frame: CapturedSurfaceFrame,
+        initial_slots: list[HandCardSlot],
+        ui_snap: TableUiSnapshot,
+        human_state: HumanInputState,
+        decision_cards: str,
+    ) -> tuple[bool, list[HandCardSlot], HumanInputState, np.ndarray]:
+        """Per-click closed-loop card selector resilient to HLDDZ's built-in smart auto-popup (`智能选牌`).
+
+        Why per-click closed-loop:
+          In《欢乐斗地主》, clicking a 1st or 2nd card of a straight / consecutive-pair / triple combo often makes
+          the client automatically pop up the next card or an entire maximal run. By re-perceiving with fast
+          `with_ocr=False` YOLO (~45 ms) after every single card tap, we:
+            1. Automatically absorb any target cards the game client already popped up (never double-tapping
+               them back down into a broken illegal straight);
+            2. Immediately detect and deselect any extra head/tail cards the client over-popped;
+            3. Refuse to click '出牌' unless the live popped set strictly matches `Counter(decision_cards)`.
+        """
+        want = Counter(decision_cards)
+        cur_slots = list(initial_slots)
+        latest_bgr = initial_frame.bgr_image
+        scan_reverse = self.humanizer.choose_card_scan_reverse()
+
+        initial_selected_total = sum(1 for s in cur_slots if s.is_selected)
+        max_steps = min(18, max(6, len(decision_cards) + 6))
+        did_blank_reset = False
+        blink_retries = 0
+        unchanged_streak = 0
+        last_toggled_sig: tuple[str, int] | None = None
+        prev_x: float | None = None
+
+        play_match = ui_snap.get("play_card")
+        play_box = play_match.bbox if play_match is not None else (0.615, 0.52, 0.735, 0.61)
+
+        for step_idx in range(max_steps):
+            currently_selected = Counter(s.card for s in cur_slots if s.is_selected)
+            if currently_selected == want:
+                return True, cur_slots, human_state, latest_bgr
+
+            # Single-card play safeguard: if we started from 0 selected cards, tapped our 1 target card once,
+            # and the '出牌' pill already lit up bright yellow/orange, accept without risking a double-tap undo.
+            if (
+                len(decision_cards) == 1
+                and step_idx >= 1
+                and initial_selected_total == 0
+                and sum(currently_selected.values()) == 0
+                and self.ui_detector._check_pill_enabled_hsv(latest_bgr, play_box)
+            ):
+                return True, cur_slots, human_state, latest_bgr
+
+            avail = Counter(s.card for s in cur_slots)
+            if want - avail:
+                if blink_retries < 2:
+                    blink_retries += 1
+                    time.sleep(0.12)
+                    v_frame, v_cards, _, v_human, _ = self.perceive(surface, with_ocr=False)
+                    if self._is_player_taking_over(v_human):
+                        return False, cur_slots, v_human, v_frame.bgr_image
+                    cur_slots = list(v_cards.hand_slots)
+                    latest_bgr = v_frame.bgr_image
+                    human_state = v_human
+                    continue
+                return False, cur_slots, human_state, latest_bgr
+
+            excess = currently_selected - want
+            missing = want - currently_selected
+
+            # If >=4 completely unrelated cards are pre-popped, try a 1-tap empty table felt reset once
+            if (
+                sum(excess.values()) >= 4
+                and sum((currently_selected & want).values()) == 0
+                and not did_blank_reset
+            ):
+                did_blank_reset = True
+                fx, fy = self.humanizer.sample_neutral_felt_point()
+                if not self._dispatch_humanized_click(
+                    surface, fx, fy, human_state=human_state, restore_cursor=False
+                ):
+                    return False, cur_slots, human_state, latest_bgr
+                time.sleep(0.16)
+                v_frame, v_cards, _, v_human, _ = self.perceive(surface, with_ocr=False)
+                if self._is_player_taking_over(v_human):
+                    return False, cur_slots, v_human, v_frame.bgr_image
+                cur_slots = list(v_cards.hand_slots)
+                latest_bgr = v_frame.bgr_image
+                human_state = v_human
+                continue
+
+            indexed_slots = self._index_hand_slots(cur_slots)
+            if scan_reverse:
+                indexed_slots = list(reversed(indexed_slots))
+
+            # Always deselect excess cards first (pushing a popped card down never triggers upward smart-popup,
+            # and trims any extra cards over-popped by the client's straight auto-complete).
+            candidates: list[tuple[tuple[str, int], HandCardSlot]] = []
+            if excess:
+                candidates = [(sig, s) for sig, s in indexed_slots if s.is_selected and excess[s.card] > 0]
+            elif missing:
+                candidates = [(sig, s) for sig, s in indexed_slots if (not s.is_selected) and missing[s.card] > 0]
+
+            if not candidates:
+                break
+
+            # If the previous tap on `last_toggled_sig` didn't register, retry dead-center with `force_activate`
+            chosen_sig, target_slot = candidates[0]
+            retrying_same_slot = (chosen_sig == last_toggled_sig and unchanged_streak >= 1)
+            if retrying_same_slot:
+                cx, cy = target_slot.click_xy
+                force_act = True
+            else:
+                cx, cy = self.humanizer.sample_card_point(target_slot)
+                force_act = False
+
+            prev_state_sig = tuple((s.card, s.is_selected) for s in cur_slots)
+            prev_target_y1 = target_slot.bbox[1]
+            probe_img = latest_bgr if step_idx == 0 else None
+
+            if not self._dispatch_humanized_click(
+                surface,
+                cx,
+                cy,
+                human_state=human_state,
+                force_activate=force_act,
+                restore_cursor=False,
+                verify_effect_on_frame=probe_img,
+            ):
+                return False, cur_slots, human_state, latest_bgr
+
+            prev_x = cx
+            last_toggled_sig = chosen_sig
+
+            # Wait for card pop/unpop tween (~120 ms) using humanized cadence floor (0.165..0.22s),
+            # then re-perceive with fast non-OCR YOLO (~45 ms) BEFORE choosing the next click!
+            settle_s = max(
+                0.165,
+                min(0.22, self.humanizer.inter_card_delay(prev_x, cx, step_index=step_idx)),
+            )
+            if not self._sleep_interruptible(surface, settle_s):
+                return False, cur_slots, human_state, latest_bgr
+
+            v_frame, verify_cards, _, verify_human, _ = self.perceive(surface, with_ocr=False)
+            if self._is_player_taking_over(verify_human):
+                return False, cur_slots, verify_human, v_frame.bgr_image
+
+            # Mid-tween guard: if the clicked card shifted halfway (0.0055..0.013), let animation finish 90ms more
+            new_indexed = dict(self._index_hand_slots(verify_cards.hand_slots))
+            if chosen_sig in new_indexed:
+                dy = abs(new_indexed[chosen_sig].bbox[1] - prev_target_y1)
+                if (
+                    0.0055 <= dy < 0.013
+                    and new_indexed[chosen_sig].is_selected == target_slot.is_selected
+                ):
+                    time.sleep(0.09)
+                    v_frame, verify_cards, _, verify_human, _ = self.perceive(surface, with_ocr=False)
+                    if self._is_player_taking_over(verify_human):
+                        return False, cur_slots, verify_human, v_frame.bgr_image
+
+            cur_slots = list(verify_cards.hand_slots)
+            latest_bgr = v_frame.bgr_image
+            human_state = verify_human
+
+            new_state_sig = tuple((s.card, s.is_selected) for s in cur_slots)
+            if new_state_sig == prev_state_sig:
+                unchanged_streak += 1
+                if unchanged_streak >= 2:
+                    break
+            else:
+                unchanged_streak = 0
+
+        final_selected = Counter(s.card for s in cur_slots if s.is_selected)
+        return (final_selected == want), cur_slots, human_state, latest_bgr
+
     def _execute_play_action_humanized(
         self,
         surface: TargetSurface,
@@ -978,7 +1163,7 @@ class HlddzAutomationRunner:
         top_candidates: list[tuple[str, float]],
         rival_valid: bool,
     ) -> None:
-        """Think naturally, perform multi-point jittered card selection (with occasional human micro-ops), and play."""
+        """Think naturally, execute closed-loop smart-popup-aware card selection, verify match, and submit."""
         # 1. Realistic human thinking pause before touching cards/buttons
         think_s = self.humanizer.turn_think_delay(
             phase=phase,
@@ -990,8 +1175,8 @@ class HlddzAutomationRunner:
             return
 
         # Re-check fallback liveness guard on exotic/occluded modes
-        if phase == "my_turn_follow" and (not rival_valid or self._round.play_fail_streak >= 2):
-            if ui_snap.has("hint_btn") and self._round.play_fail_streak == 2:
+        if phase == "my_turn_follow" and (not rival_valid or self._round.play_fail_streak >= 3):
+            if ui_snap.has("hint_btn") and self._round.play_fail_streak == 3:
                 print("    [容错兜底] 点击『提示』调用客户端合法解...")
                 if not self._click_ui_humanized(surface, ui_snap, "hint_btn", human_state, bgr_frame=frame.bgr_image):
                     return
@@ -1031,76 +1216,30 @@ class HlddzAutomationRunner:
                 return
             decision_cards = hand_before[-1]
 
-        # 3. Clean Single-Pointer Sequential Card Selection (no synthetic hesitation double-taps!)
-        want = Counter(decision_cards)
-        cur_slots = cards_snap.hand_slots
-        scan_reverse = self.humanizer.choose_card_scan_reverse()
+        # 3. Closed-Loop Smart-Popup-Aware Card Selection (re-checks YOLO after every tap!)
+        matched, cur_slots, human_state, _ = self._select_cards_closed_loop(
+            surface=surface,
+            initial_frame=frame,
+            initial_slots=cards_snap.hand_slots,
+            ui_snap=ui_snap,
+            human_state=human_state,
+            decision_cards=decision_cards,
+        )
 
-        for attempt in range(2):
-            currently_selected = Counter(s.card for s in cur_slots if s.is_selected)
-            if currently_selected == want:
-                break
-
-            ordered_slots = list(reversed(cur_slots)) if scan_reverse else list(cur_slots)
-            to_toggle: list[HandCardSlot] = []
-
-            excess = currently_selected - want
-            for slot in ordered_slots:
-                if slot.is_selected and excess[slot.card] > 0:
-                    to_toggle.append(slot)
-                    excess[slot.card] -= 1
-
-            missing = want - currently_selected
-            for slot in ordered_slots:
-                if not slot.is_selected and missing[slot.card] > 0:
-                    to_toggle.append(slot)
-                    missing[slot.card] -= 1
-
-            if not to_toggle:
-                break
-
-            prev_x: float | None = None
-            for idx, slot in enumerate(to_toggle):
-                cx, cy = self.humanizer.sample_card_point(slot)
-                if idx > 0:
-                    gap_s = self.humanizer.inter_card_delay(prev_x, cx, step_index=idx)
-                    if not self._sleep_interruptible(surface, gap_s):
-                        return
-                probe_img = frame.bgr_image if (idx == 0 and attempt == 0) else None
-                if not self._dispatch_humanized_click(
-                    surface,
-                    cx,
-                    cy,
-                    human_state=human_state,
-                    force_activate=(attempt == 1),
-                    restore_cursor=False,
-                    verify_effect_on_frame=probe_img,
-                ):
-                    return
-                prev_x = cx
-
-            # Wait at least 0.22s so the mobile card pop-up tween animation finishes completely before verifying!
-            settle_s = max(0.22, self.humanizer.pre_submit_delay(len(to_toggle)))
-            time.sleep(settle_s)
-            v_frame, verify_cards, _, verify_human, _ = self.perceive(surface, with_ocr=False)
-            if self._is_player_taking_over(verify_human):
-                return
-            human_state = verify_human
-            cur_slots = verify_cards.hand_slots
-
-            # Guard against double-clicking a card back down:
-            # 1) If YOLO pop-up matches `want`, selection succeeded!
-            if Counter(s.card for s in cur_slots if s.is_selected) == want:
-                break
-            # 2) If we started from 0 selected cards for a 1-card play (e.g. 'A' in 'DXAJ') and the '出牌' pill
-            #    already turned bright yellow/orange, the client ALREADY accepted 'A' — NEVER click 'A' a second time!
-            play_box = ui_snap.get("play_card").bbox if ui_snap.get("play_card") else (0.615, 0.52, 0.735, 0.61)
-            if (
-                len(decision_cards) == 1
-                and currently_selected == Counter()
-                and self.ui_detector._check_pill_enabled_hsv(v_frame.bgr_image, play_box)
-            ):
-                break
+        # 4. Strict Pre-Submit Gate: NEVER click "出牌" when popped cards don't match `decision_cards`!
+        if not matched:
+            self._round.play_fail_streak += 1
+            popped_now = "".join(s.card for s in cur_slots if s.is_selected)
+            if popped_now:
+                fx, fy = self.humanizer.sample_neutral_felt_point()
+                self._dispatch_humanized_click(
+                    surface, fx, fy, human_state=human_state, restore_cursor=True
+                )
+            print(
+                f"    [选牌校验未通过] 目标={format_pretty_cards(decision_cards)} "
+                f"当前弹起={format_pretty_cards(popped_now) if popped_now else '无'}，已拦截非法出牌并准备重选"
+            )
+            return
 
         # 5. Click "出牌" with jittered button interior point & restore cursor back if user was outside!
         play_match = ui_snap.get("play_card")

@@ -101,7 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "macos", "android", "windows", "linux"],
         help="目标运行平台适配器 (默认: auto 自动识别当前系统)",
     )
-    sub = p.add_subparsers(dest="command", default="daemon")
+    p.set_defaults(func=_cmd_daemon)
+    sub = p.add_subparsers(dest="command")
 
     p_daemon = sub.add_parser("daemon", help="零配置一键启动全自动守护进程（自动弹窗请求权限、自动寻窗、实时输出诊断画面并支持远程热控）")
     p_daemon.set_defaults(func=_cmd_daemon)

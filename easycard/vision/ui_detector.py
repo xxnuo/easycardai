@@ -46,10 +46,10 @@ UI_SEARCH_ROIS: dict[str, tuple[float, float, float, float]] = {
     "play_card": (0.18, 0.50, 0.86, 0.76),
     "pass_btn": (0.14, 0.50, 0.86, 0.76),
     "yaobuqi": (0.18, 0.50, 0.86, 0.76),
-    # Three players' "不出" (Pass) speech/text indicators
-    "pass_left": (0.18, 0.38, 0.40, 0.56),
-    "pass_right": (0.60, 0.38, 0.82, 0.56),
-    "pass_self": (0.38, 0.52, 0.62, 0.72),
+    # Three players' "不出" (Pass) speech/text indicators (includes mobile HLDDZ upper-middle speech text)
+    "pass_left": (0.16, 0.28, 0.44, 0.50),
+    "pass_right": (0.56, 0.28, 0.84, 0.50),
+    "pass_self": (0.38, 0.46, 0.62, 0.68),
     # Landlord hat icon near each player's avatar
     "landlord_right": (0.80, 0.22, 0.96, 0.44),
     "landlord_self": (0.00, 0.72, 0.14, 0.96),
@@ -73,11 +73,12 @@ OCR_BUTTON_KEYWORDS: dict[str, tuple[str, tuple[float, float, float, float]]] = 
     "chaojijiabei_btn": ("超级加倍", (0.14, 0.48, 0.88, 0.78)),
     "jiabei_btn": ("加倍", (0.14, 0.48, 0.86, 0.78)),
     "bujiabei_btn": ("不加倍", (0.14, 0.48, 0.86, 0.78)),
-    "play_card": ("出牌", (0.18, 0.48, 0.86, 0.78)),
+    "play_card": ("出牌", (0.50, 0.48, 0.86, 0.68)),
+    "pass_btn": ("不出", (0.18, 0.50, 0.42, 0.66)),
     "yaobuqi": ("要不起", (0.18, 0.48, 0.86, 0.78)),
-    "continue": ("继续", (0.50, 0.60, 0.98, 0.96)),
-    "start_game": ("开始游戏", (0.30, 0.45, 0.85, 0.88)),
-    "quick_start": ("快速开始", (0.55, 0.68, 0.98, 0.99)),
+    "continue": ("继续", (0.30, 0.55, 0.98, 0.98)),
+    "quick_start": ("再来一局", (0.30, 0.55, 0.98, 0.98)),
+    "start_game": ("开始", (0.30, 0.45, 0.95, 0.95)),
     "tuoguan": ("取消托管", (0.30, 0.62, 0.70, 0.96)),
 }
 

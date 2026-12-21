@@ -64,8 +64,8 @@ class LiveBridgeDaemon:
             "surface_id": None,
             "window_query": None,
             "yolo_conf": 0.55,
-            "ui_threshold": 0.75,
-            "use_ocr": False,
+            "ui_threshold": 0.74,
+            "use_ocr": True,
         }
         if not self.control_file.is_file():
             _atomic_write_json(self.control_file, default_ctrl)
@@ -189,10 +189,14 @@ class _TelemetryRunner(HlddzAutomationRunner):
         if now - self._daemon._last_img_dump >= 1.2:
             self._daemon._last_img_dump = now
             self._daemon._dump_windows_list()
-            frame.pil_image.save(self._daemon.raw_img_file)
+            raw_tmp = self._daemon.raw_img_file.with_name("latest_raw.tmp.png")
+            ann_tmp = self._daemon.ann_img_file.with_name("latest_annotated.tmp.png")
+            frame.pil_image.save(raw_tmp)
+            raw_tmp.replace(self._daemon.raw_img_file)
             banner = f"Mode={self.cfg.mode} | Hand({len(cards_snap.hand_str)})={cards_snap.hand_str} | Bottom={cards_snap.bottom_str}"
             ann = render_diagnostic_image(frame.bgr_image, cards_snap, ui_snap, banner_text=banner)
-            cv2.imwrite(str(self._daemon.ann_img_file), ann)
+            cv2.imwrite(str(ann_tmp), ann)
+            ann_tmp.replace(self._daemon.ann_img_file)
 
         _atomic_write_json(
             self._daemon.status_file,

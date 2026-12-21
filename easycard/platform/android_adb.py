@@ -37,7 +37,6 @@ class AndroidAdbPlatformAdapter(PlatformAdapter):
         if not m:
             return 1920, 1080
         w, h = int(m.group(1)), int(m.group(2))
-        # HLDDZ runs in landscape; ensure logical width >= height when rotated
         return (max(w, h), min(w, h))
 
     def list_surfaces(self) -> list[TargetSurface]:
@@ -79,11 +78,18 @@ class AndroidAdbPlatformAdapter(PlatformAdapter):
             return next((s for s in surfaces if q in s.surface_id.lower() or q in s.title.lower()), None)
         return surfaces[0]
 
-    def capture_surface(self, surface: TargetSurface) -> CapturedSurfaceFrame:
+    def capture_surface(self, surface: TargetSurface, max_width: int = 1600) -> CapturedSurfaceFrame:
         png_bytes = self._adb(surface.surface_id, "exec-out", "screencap", "-p")
         pil_img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
         pil_img.load()
+        orig_w, orig_h = pil_img.size
         bgr = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+        if max_width > 0 and orig_w > max_width:
+            scale = max_width / float(orig_w)
+            nw = max_width
+            nh = max(1, int(round(orig_h * scale)))
+            bgr = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+            pil_img = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
         w, h = pil_img.size
         updated_surface = TargetSurface(
             surface_id=surface.surface_id,
@@ -92,8 +98,8 @@ class AndroidAdbPlatformAdapter(PlatformAdapter):
             title=surface.title,
             x=0.0,
             y=0.0,
-            width=float(w),
-            height=float(h),
+            width=float(orig_w),
+            height=float(orig_h),
         )
         return CapturedSurfaceFrame(
             surface=updated_surface,
@@ -109,8 +115,10 @@ class AndroidAdbPlatformAdapter(PlatformAdapter):
         surface: TargetSurface,
         norm_x: float,
         norm_y: float,
-        activate: bool = True,
+        activate: bool = False,
         double_click: bool = False,
+        restore_cursor: bool = True,
+        abort_if_human_active_within: float = 0.45,
     ) -> tuple[float, float]:
         px = int(round(min(max(norm_x, 0.01), 0.99) * surface.width))
         py = int(round(min(max(norm_y, 0.01), 0.99) * surface.height))

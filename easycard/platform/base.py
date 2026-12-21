@@ -1,4 +1,4 @@
-"""OS-agnostic platform abstraction layer (PAL) for window/device capture, input actuation, and system OCR.
+"""OS-agnostic platform abstraction layer (PAL) for window/device capture, input actuation, human-activity sensing, and system OCR.
 
 All upper layers (`vision`, `agents`, `recorder`, `runner`) depend strictly on `PlatformAdapter`
 and these data structures, never on macOS / Windows / Linux / Android specifics.
@@ -18,7 +18,7 @@ from PIL import Image
 class TargetSurface:
     """Represents a capturable and interactive game surface (desktop window or mobile screen)."""
 
-    surface_id: str          # Window ID on desktop (e.g. "1482") or ADB serial on Android (e.g. "127.0.0.1:5555")
+    surface_id: str          # Window ID on desktop (e.g. "19899") or ADB serial on Android (e.g. "127.0.0.1:5555")
     platform: str            # "macos" | "windows" | "linux" | "android"
     owner: str               # Process/package owner name
     title: str               # Window title or device model
@@ -50,7 +50,7 @@ class CapturedSurfaceFrame:
 
     @property
     def scale_x(self) -> float:
-        """Ratio of captured pixel width to logical input width (e.g. 2.0 on macOS Retina)."""
+        """Ratio of captured pixel width to logical input width (e.g. 1.0 or 2.0 on Retina)."""
         return self.pixel_width / max(self.surface.width, 1.0)
 
     @property
@@ -65,6 +65,18 @@ class OcrSpan:
     text: str
     confidence: float
     bbox: tuple[float, float, float, float]  # (x1, y1, x2, y2) in 0..1
+
+
+@dataclass(frozen=True)
+class HumanInputState:
+    """OS-agnostic physical human input & window visibility telemetry for non-fighting human takeover."""
+
+    idle_seconds: float = 999.0                      # Seconds since last genuine human mouse/keyboard/touch activity
+    cursor_xy: tuple[float, float] = (0.0, 0.0)      # Current logical cursor position
+    cursor_in_surface: bool = False                  # True if cursor currently hovers inside target surface
+    frontmost_is_target: bool = True                 # True if target game window/app is currently active
+    surface_occluded: bool = False                   # True if another normal window covers target gameplay region
+    mouse_buttons_down: int = 0                      # Bitmask of currently held physical mouse buttons
 
 
 class PlatformAdapter(ABC):
@@ -86,7 +98,7 @@ class PlatformAdapter(ABC):
         """Locate the target game window/device by explicit ID, substring query, or default keywords."""
 
     @abstractmethod
-    def capture_surface(self, surface: TargetSurface) -> CapturedSurfaceFrame:
+    def capture_surface(self, surface: TargetSurface, max_width: int = 1600) -> CapturedSurfaceFrame:
         """Capture an up-to-date RGB/BGR image of `surface` (even if occluded when OS supports it)."""
 
     @abstractmethod
@@ -95,18 +107,41 @@ class PlatformAdapter(ABC):
         surface: TargetSurface,
         norm_x: float,
         norm_y: float,
-        activate: bool = True,
+        activate: bool = False,
         double_click: bool = False,
+        restore_cursor: bool = True,
+        abort_if_human_active_within: float = 0.45,
     ) -> tuple[float, float]:
         """Dispatch a left-click / tap at normalized (0.0..1.0, 0.0..1.0) coordinates within `surface`.
 
-        Returns the actual platform coordinates `(x, y)` dispatched.
+        Returns the actual platform coordinates `(x, y)` dispatched, or `(-1.0, -1.0)` if safely
+        aborted due to concurrent human input or window occlusion.
         """
 
     def ocr_frame(self, frame: CapturedSurfaceFrame) -> list[OcrSpan]:
         """Optional system-native OCR capability (e.g. Apple Vision on macOS). Returns [] if unsupported."""
         return []
 
+    def get_human_input_state(self, surface: TargetSurface | None = None) -> HumanInputState:
+        """Query physical human input idle duration and window focus/occlusion status."""
+        return HumanInputState()
+
+    def capture_and_perceive_native(
+        self,
+        surface: TargetSurface,
+        with_ocr: bool = True,
+        max_width: int = 1536,
+    ) -> tuple[CapturedSurfaceFrame, list[OcrSpan], HumanInputState]:
+        """Fused single-roundtrip capture + native OCR + human-input telemetry (overridden by fast native bridges)."""
+        human = self.get_human_input_state(surface)
+        frame = self.capture_surface(surface, max_width=max_width)
+        ocr = self.ocr_frame(frame) if with_ocr else []
+        return frame, ocr, human
+
     def ensure_permissions(self, prompt: bool = True) -> dict[str, bool]:
         """Check or trigger native OS permission dialogs (Screen Recording / Accessibility)."""
         return {"screen_capture": True, "accessibility": True}
+
+    def close(self) -> None:
+        """Release any persistent native bridge resources."""
+        return None

@@ -5,7 +5,13 @@ from __future__ import annotations
 import sys
 
 from .android_adb import AndroidAdbPlatformAdapter
-from .base import CapturedSurfaceFrame, OcrSpan, PlatformAdapter, TargetSurface
+from .base import (
+    CapturedSurfaceFrame,
+    HumanInputState,
+    OcrSpan,
+    PlatformAdapter,
+    TargetSurface,
+)
 from .linux import LinuxPlatformAdapter
 from .macos import MacOSPlatformAdapter
 from .windows import WindowsPlatformAdapter
@@ -35,6 +41,7 @@ def create_platform_adapter(platform_name: str = "auto") -> PlatformAdapter:
 __all__ = [
     "AndroidAdbPlatformAdapter",
     "CapturedSurfaceFrame",
+    "HumanInputState",
     "LinuxPlatformAdapter",
     "MacOSPlatformAdapter",
     "OcrSpan",

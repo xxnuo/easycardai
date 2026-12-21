@@ -26,7 +26,7 @@ class LinuxPlatformAdapter(PlatformAdapter):
     ) -> TargetSurface | None:
         raise NotImplementedError("LinuxPlatformAdapter: wire X11 window search or use --platform android for Redroid.")
 
-    def capture_surface(self, surface: TargetSurface) -> CapturedSurfaceFrame:
+    def capture_surface(self, surface: TargetSurface, max_width: int = 1600) -> CapturedSurfaceFrame:
         raise NotImplementedError("LinuxPlatformAdapter: wire XComposite / PipeWire capture.")
 
     def click_normalized(
@@ -34,7 +34,9 @@ class LinuxPlatformAdapter(PlatformAdapter):
         surface: TargetSurface,
         norm_x: float,
         norm_y: float,
-        activate: bool = True,
+        activate: bool = False,
         double_click: bool = False,
+        restore_cursor: bool = True,
+        abort_if_human_active_within: float = 0.45,
     ) -> tuple[float, float]:
         raise NotImplementedError("LinuxPlatformAdapter: wire XTestFakeButtonEvent / ydotool.")

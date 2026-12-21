@@ -11,6 +11,7 @@ class BidDecision:
     should_bid: bool
     bid_score: float
     farmer_score: float
+    recommended_score_level: int = 0   # 0, 1, 2, 3 for 1分/2分/3分 score-bidding rooms
     reason: str = ""
 
 
@@ -41,7 +42,7 @@ class BaseCardAgent(ABC):
         is_steal: bool = False,
         already_bid_once: bool = False,
     ) -> BidDecision:
-        """Decide whether to 叫地主 (`is_steal=False`) or 抢地主 (`is_steal=True`)."""
+        """Decide whether to 叫地主 (`is_steal=False`), 抢地主 (`is_steal=True`), or 1/2/3分."""
 
     @abstractmethod
     def decide_double(
@@ -65,6 +66,24 @@ class BaseCardAgent(ABC):
     @abstractmethod
     def record_move(self, seat_position: str, played_cards: str) -> None:
         """Advance internal game state after any player (`landlord`, `landlord_down`, `landlord_up`) plays or passes (`""`)."""
+
+    def sync_turn_state(
+        self,
+        my_position: str,
+        my_hand_cards: str,
+        bottom_cards: str = "",
+        rival_move_cards: str = "",
+        rival_seat: str | None = None,
+        played_by_seat: dict[str, str] | None = None,
+        action_history: list[tuple[str, str]] | None = None,
+        cards_left_by_seat: dict[str, int] | None = None,
+    ) -> bool:
+        """Re-synchronize internal model state directly from live screen truth (mid-game or post-human-takeover).
+
+        Returns `True` if state is clean and ready for `decide_play()`.
+        """
+        self.init_round(my_position, my_hand_cards, bottom_cards)
+        return True
 
     @abstractmethod
     def decide_play(self) -> PlayDecision:

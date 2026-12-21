@@ -106,3 +106,7 @@ class PlatformAdapter(ABC):
     def ocr_frame(self, frame: CapturedSurfaceFrame) -> list[OcrSpan]:
         """Optional system-native OCR capability (e.g. Apple Vision on macOS). Returns [] if unsupported."""
         return []
+
+    def ensure_permissions(self, prompt: bool = True) -> dict[str, bool]:
+        """Check or trigger native OS permission dialogs (Screen Recording / Accessibility)."""
+        return {"screen_capture": True, "accessibility": True}

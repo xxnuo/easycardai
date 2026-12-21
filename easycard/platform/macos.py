@@ -56,6 +56,17 @@ class MacOSPlatformAdapter(PlatformAdapter):
             )
         return BRIDGE_BIN
 
+    def ensure_permissions(self, prompt: bool = True) -> dict[str, bool]:
+        cmd = [str(self.bin_path), "permissions"]
+        if prompt:
+            cmd.append("--prompt")
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        raw = json.loads(res.stdout.strip() or "{}")
+        return {
+            "screen_capture": bool(raw.get("screen_capture", False)),
+            "accessibility": bool(raw.get("accessibility", False)),
+        }
+
     def list_surfaces(self) -> list[TargetSurface]:
         res = subprocess.run(
             [str(self.bin_path), "list-windows"],

@@ -1,17 +1,22 @@
-"""Unified CLI entrypoint for EasyCardAI (`easycard list-surfaces | inspect | run`)."""
+"""Unified CLI entrypoint for EasyCardAI (`easycard daemon | list-surfaces | inspect | run`)."""
 
 from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
 
 from easycard.agents import create_agent
 from easycard.platform import create_platform_adapter
 from easycard.recorder import DEFAULT_TRAJECTORY_FILE, TrajectoryRecorder
 from easycard.runner import HlddzAutomationRunner, RunnerConfig
+from easycard.runner.live_daemon import LiveBridgeDaemon
 from easycard.vision import HlddzUiDetector, YoloCardDetector
+
+
+def _cmd_daemon(args: argparse.Namespace) -> int:
+    daemon = LiveBridgeDaemon(platform_name=args.platform)
+    return daemon.run()
 
 
 def _cmd_list_surfaces(args: argparse.Namespace) -> int:
@@ -37,7 +42,7 @@ def _resolve_target_surface(adapter, surface_id: str | None, window_query: str |
     if target is None:
         print(
             "[错误] 未找到匹配的《欢乐斗地主》窗口。\n"
-            "  1. 请先运行 `uv run easycard list-surfaces` 查看窗口列表与 ID；\n"
+            "  1. 请先运行 `.venv/bin/easycard list-surfaces` 查看窗口列表与 ID；\n"
             "  2. 确保游戏窗口未最小化，并通过 `--surface-id <ID>` 或 `--window <关键词>` 指定；\n"
             "  3. macOS 需授予当前终端『屏幕录制』与（全自动点击时）『辅助功能』权限。",
             file=sys.stderr,
@@ -96,7 +101,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "macos", "android", "windows", "linux"],
         help="目标运行平台适配器 (默认: auto 自动识别当前系统)",
     )
-    sub = p.add_subparsers(dest="command", required=True)
+    sub = p.add_subparsers(dest="command", default="daemon")
+
+    p_daemon = sub.add_parser("daemon", help="零配置一键启动全自动守护进程（自动弹窗请求权限、自动寻窗、实时输出诊断画面并支持远程热控）")
+    p_daemon.set_defaults(func=_cmd_daemon)
 
     p_list = sub.add_parser("list-surfaces", help="列出当前系统所有可见窗口或连接的 Android 设备")
     p_list.add_argument("--window", default=None, help="可选窗口标题/进程名过滤词")
@@ -138,7 +146,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    func = getattr(args, "func", _cmd_daemon)
+    return int(func(args))
 
 
 if __name__ == "__main__":

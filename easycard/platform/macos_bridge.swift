@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -35,12 +36,27 @@ struct CaptureResult: Codable {
     let error: String?
 }
 
+struct PermissionStatus: Codable {
+    let screen_capture: Bool
+    let accessibility: Bool
+}
+
 func printJSON<T: Encodable>(_ value: T) {
     let encoder = JSONEncoder()
     if let data = try? encoder.encode(value),
        let text = String(data: data, encoding: .utf8) {
         print(text)
     }
+}
+
+func checkPermissions(prompt: Bool) -> PermissionStatus {
+    var screenOk = CGPreflightScreenCaptureAccess()
+    if !screenOk && prompt {
+        screenOk = CGRequestScreenCaptureAccess()
+    }
+    let opts: NSDictionary = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as NSString: prompt]
+    let axOk = AXIsProcessTrustedWithOptions(opts)
+    return PermissionStatus(screen_capture: screenOk, accessibility: axOk)
 }
 
 func listWindowsCG() -> [WindowRecord] {
@@ -149,14 +165,12 @@ func captureWindow(windowId: Int?, query: String?, outPath: String) -> CaptureRe
         )
     }
 
-    // 1. Primary: Official Apple ScreenCaptureKit (macOS 14+, background/occluded window capture, shadow-free)
     if #available(macOS 14.0, *) {
         if let scResult = captureViaScreenCaptureKit(win: win, outPath: outPath) {
             return scResult
         }
     }
 
-    // 2. Fallback: Official macOS screencapture -x -o -l <windowID>
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
     proc.arguments = ["-x", "-o", "-l", String(win.id), outPath]
@@ -251,7 +265,7 @@ func clickPoint(x: Double, y: Double, pid: Int?, doubleClick: Bool) {
 
 let args = CommandLine.arguments
 guard args.count >= 2 else {
-    fputs("Usage: macos_bridge <list-windows|capture|ocr|click> [options]\n", stderr)
+    fputs("Usage: macos_bridge <permissions|list-windows|capture|ocr|click> [options]\n", stderr)
     exit(1)
 }
 
@@ -263,6 +277,9 @@ func argValue(_ flag: String) -> String? {
 }
 
 switch args[1] {
+case "permissions":
+    let prompt = args.contains("--prompt")
+    printJSON(checkPermissions(prompt: prompt))
 case "list-windows":
     printJSON(listWindowsCG())
 case "capture":

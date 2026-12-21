@@ -1,9 +1,4 @@
-"""macOS PlatformAdapter using Apple's official ScreenCaptureKit, CoreGraphics, AppKit, and Vision APIs.
-
-Runs `macos_bridge serve` as a persistent native JSON-RPC co-process to eliminate process-spawn
-overhead, cache `SCShareableContent`, execute in-memory Apple Silicon Vision OCR without redundant PNG writes,
-and sense physical human mouse/keyboard activity via `CGEventSource` to prevent cursor fighting.
-"""
+"""macOS PlatformAdapter using Apple's official ScreenCaptureKit, CoreGraphics, AppKit, and Vision APIs."""
 
 from __future__ import annotations
 
@@ -192,8 +187,11 @@ class MacOSPlatformAdapter(PlatformAdapter):
     def _parse_human_state(raw: dict[str, Any] | None) -> HumanInputState:
         if not raw:
             return HumanInputState()
+        idle = float(raw.get("idle_seconds", 999.0))
+        g_idle = float(raw.get("game_click_idle_seconds", 999.0))
         return HumanInputState(
-            idle_seconds=float(raw.get("idle_seconds", 999.0)),
+            idle_seconds=idle,
+            game_click_idle_seconds=g_idle,
             cursor_xy=(float(raw.get("cursor_x", 0.0)), float(raw.get("cursor_y", 0.0))),
             cursor_in_surface=bool(raw.get("cursor_in_surface", False)),
             frontmost_is_target=bool(raw.get("frontmost_is_target", True)),
@@ -228,7 +226,7 @@ class MacOSPlatformAdapter(PlatformAdapter):
         self,
         surface: TargetSurface,
         with_ocr: bool = True,
-        max_width: int = 1536,
+        max_width: int = 1360,
     ) -> tuple[CapturedSurfaceFrame, list[OcrSpan], HumanInputState]:
         payload = self._rpc(
             {
@@ -274,7 +272,7 @@ class MacOSPlatformAdapter(PlatformAdapter):
         human_state = self._parse_human_state(payload.get("human"))
         return frame, ocr_spans, human_state
 
-    def capture_surface(self, surface: TargetSurface, max_width: int = 1536) -> CapturedSurfaceFrame:
+    def capture_surface(self, surface: TargetSurface, max_width: int = 1360) -> CapturedSurfaceFrame:
         frame, _, _ = self.capture_and_perceive_native(surface, with_ocr=False, max_width=max_width)
         return frame
 
@@ -287,24 +285,30 @@ class MacOSPlatformAdapter(PlatformAdapter):
         double_click: bool = False,
         restore_cursor: bool = True,
         abort_if_human_active_within: float = 0.45,
+        hold_ms: int | None = None,
+        move_steps: int = 3,
+        background_only: bool = False,
     ) -> tuple[float, float]:
         cx = min(max(norm_x, 0.01), 0.99)
         cy = min(max(norm_y, 0.01), 0.99)
         screen_x = surface.x + cx * surface.width
         screen_y = surface.y + cy * surface.height
-        res = self._rpc(
-            {
-                "cmd": "click",
-                "x": round(screen_x, 1),
-                "y": round(screen_y, 1),
-                "window_id": int(surface.surface_id) if surface.surface_id.isdigit() else None,
-                "pid": int(surface.pid) if surface.pid > 0 else None,
-                "activate": bool(activate),
-                "double_click": bool(double_click),
-                "restore_cursor": bool(restore_cursor),
-                "abort_human_within": float(abort_if_human_active_within),
-            }
-        )
+        payload: dict[str, Any] = {
+            "cmd": "click",
+            "x": round(screen_x, 2),
+            "y": round(screen_y, 2),
+            "window_id": int(surface.surface_id) if surface.surface_id.isdigit() else None,
+            "pid": int(surface.pid) if surface.pid > 0 else None,
+            "activate": bool(activate),
+            "double_click": bool(double_click),
+            "restore_cursor": bool(restore_cursor),
+            "abort_human_within": float(abort_if_human_active_within),
+            "move_steps": int(move_steps),
+            "background_only": bool(background_only),
+        }
+        if hold_ms is not None:
+            payload["hold_ms"] = int(hold_ms)
+        res = self._rpc(payload)
         if not res.get("ok", False):
             return -1.0, -1.0
         return screen_x, screen_y
@@ -313,7 +317,7 @@ class MacOSPlatformAdapter(PlatformAdapter):
         with tempfile.NamedTemporaryFile(prefix="easycard_ocr_", suffix=".jpg", delete=False) as tmp:
             tmp_path = tmp.name
         try:
-            cv2.imwrite(tmp_path, frame.bgr_image, [int(cv2.IMWRITE_JPEG_QUALITY), 93])
+            cv2.imwrite(tmp_path, frame.bgr_image, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
             raw = self._rpc({"cmd": "ocr", "image": tmp_path, "fast_ocr": False})
             return self._parse_ocr_items(raw)
         finally:

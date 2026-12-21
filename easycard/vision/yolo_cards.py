@@ -59,12 +59,13 @@ class DetectedCard:
 
 @dataclass(frozen=True)
 class HandCardSlot:
-    """A card in the player's own bottom hand row with pop-up state and safe click coordinates."""
+    """A card in the player's own bottom hand row with pop-up state and neighbor-safe jitter bounds."""
 
     card: str
     bbox: tuple[float, float, float, float]
     is_selected: bool                            # True when card is popped upward in HLDDZ UI
     click_xy: tuple[float, float]                # Safe normalized (x, y) on exposed left strip / center
+    safe_box: tuple[float, float, float, float] | None = None  # Neighbor-safe inner 2D jitter bounds
 
 
 @dataclass
@@ -82,17 +83,14 @@ class TableCardSnapshot:
 
     @property
     def hand_str(self) -> str:
-        """Player's hand cards sorted high-to-low (matching HLDDZ visual hand order)."""
         return sort_cards_high_to_low(s.card for s in self.hand_slots)
 
     @property
     def hand_visual_str(self) -> str:
-        """Player's hand cards in exact left-to-right visual order."""
         return "".join(s.card for s in self.hand_slots)
 
     @property
     def selected_hand_str(self) -> str:
-        """Currently popped-up (selected) cards in the player's hand."""
         return sort_cards_high_to_low(s.card for s in self.hand_slots if s.is_selected)
 
     @property
@@ -113,7 +111,6 @@ class TableCardSnapshot:
 
 
 def _nms_boxes(boxes_xyxy: np.ndarray, scores: np.ndarray, iou_thresh: float) -> list[int]:
-    """Standard greedy NMS returning kept indices."""
     if len(boxes_xyxy) == 0:
         return []
     x1 = boxes_xyxy[:, 0]
@@ -169,7 +166,7 @@ class YoloCardDetector:
 
         inp = self.session.get_inputs()[0]
         self.input_name = inp.name
-        shape = inp.shape  # e.g. [1, 3, 480, 768]
+        shape = inp.shape
         self.input_h = int(shape[2]) if isinstance(shape[2], int) else 480
         self.input_w = int(shape[3]) if isinstance(shape[3], int) else 768
 
@@ -185,7 +182,6 @@ class YoloCardDetector:
             self.class_names = {i: n for i, n in enumerate(default_names)}
 
     def detect_cards(self, bgr_image: np.ndarray) -> tuple[list[DetectedCard], float]:
-        """Run letterboxed ONNX inference on a BGR image and return normalized `DetectedCard`s."""
         t0 = time.perf_counter()
         orig_h, orig_w = bgr_image.shape[:2]
         if orig_h <= 0 or orig_w <= 0:
@@ -221,7 +217,6 @@ class YoloCardDetector:
         class_ids = np.argmax(cls_scores, axis=1)
         confidences = cls_scores[np.arange(len(cls_scores)), class_ids]
 
-        # Allow slightly lower floor (0.38) strictly inside the tiny top bottom-card strip for mini joker glyphs
         low_floor = min(self.conf_threshold, 0.38)
         mask = confidences >= low_floor
         if not np.any(mask):
@@ -274,7 +269,6 @@ class YoloCardDetector:
 
     @staticmethod
     def _deduplicate_same_physical_card(cards: Sequence[DetectedCard]) -> list[DetectedCard]:
-        """Filter duplicate detections of the same rank sitting on the same card face."""
         ordered = sorted(cards, key=lambda c: -c.confidence)
         kept: list[DetectedCard] = []
         for c in ordered:
@@ -295,13 +289,11 @@ class YoloCardDetector:
 
     @staticmethod
     def _select_bottom_triplet(candidates: Sequence[DetectedCard]) -> list[DetectedCard]:
-        """Pick the 3 landlord bottom cards (supports centered layout AND shifted right when 记牌器 is expanded)."""
         if not candidates:
             return []
         ordered = sorted(candidates, key=lambda c: c.cx)
         if len(ordered) <= 3:
             return list(ordered)
-        # Slide a window of size 3 to pick the tightest, highest-confidence horizontal triplet
         best_group: list[DetectedCard] = list(ordered[:3])
         best_metric = -1e9
         for i in range(len(ordered) - 2):
@@ -317,7 +309,6 @@ class YoloCardDetector:
         return best_group
 
     def analyze_table(self, bgr_image: np.ndarray) -> TableCardSnapshot:
-        """Detect all cards and partition them into HLDDZ's 5 functional zones + accurate pop-up states."""
         detections, ms = self.detect_cards(bgr_image)
         snap = TableCardSnapshot(all_detections=detections, inference_ms=ms)
         if not detections:
@@ -328,13 +319,10 @@ class YoloCardDetector:
         play_pool: list[DetectedCard] = []
 
         for d in detections:
-            # 1. Top landlord 3 bottom cards (centered 0.44..0.55 OR shifted right 0.66..0.79 when 记牌器 is expanded)
             if 0.02 <= d.cy <= 0.215 and 0.23 <= d.cx <= 0.83:
                 bottom_pool.append(d)
-            # 2. Player's own hand row at the bottom (exclude rightmost 应用宝 sidebar x > 0.965)
             elif d.cy >= 0.57 and d.cx <= 0.965:
                 raw_hand.append(d)
-            # 3. Middle table played card zones
             elif 0.215 < d.cy < 0.57 and 0.04 <= d.cx <= 0.95:
                 play_pool.append(d)
 
@@ -374,10 +362,8 @@ class YoloCardDetector:
         y1_vals = [c.bbox[1] for c in filtered]
         max_y1 = max(y1_vals)
         med_h = median(c.height for c in filtered)
-        # Mobile HLDDZ pop-up shifts y1 up by ~0.020-0.024 (box height ~0.082); PC shifts ~0.028-0.040 (box height ~0.055)
         pop_threshold = max(0.011, min(0.019, 0.19 * med_h))
 
-        # Lower rail (largest y1 values) corresponds to unselected cards unless ALL remaining cards are popped up
         lower_cluster = [y for y in y1_vals if (max_y1 - y) <= 0.0085]
         candidate_rail = float(median(lower_cluster))
 
@@ -387,7 +373,6 @@ class YoloCardDetector:
             and (known_rail_y1 - candidate_rail) >= pop_threshold
             and abs(known_rail_y1 - candidate_rail) < 0.055
         ):
-            # Every remaining card in a small endgame hand is currently popped up
             baseline_y1 = known_rail_y1
         else:
             baseline_y1 = candidate_rail
@@ -400,15 +385,23 @@ class YoloCardDetector:
                 next_x1 = filtered[i + 1].bbox[0]
                 exposed_right = min(c.bbox[2], max(c.bbox[0] + 0.009, next_x1 - 0.0025))
                 click_x = 0.5 * (c.bbox[0] + exposed_right)
+                strip_w = max(0.002, exposed_right - c.bbox[0])
+                sx1 = c.bbox[0] + 0.20 * strip_w
+                sx2 = exposed_right - 0.20 * strip_w
             else:
                 click_x = c.cx
+                sx1 = c.bbox[0] + 0.22 * c.width
+                sx2 = c.bbox[2] - 0.22 * c.width
             click_y = min(0.89, c.bbox[1] + max(0.042, 0.95 * c.height))
+            sy1 = max(c.bbox[1] + 0.012, click_y - 0.026)
+            sy2 = min(0.90, click_y + 0.036)
             slots.append(
                 HandCardSlot(
                     card=c.card,
                     bbox=c.bbox,
                     is_selected=is_popped,
                     click_xy=(click_x, click_y),
+                    safe_box=(min(sx1, sx2), min(sy1, sy2), max(sx1, sx2), max(sy1, sy2)),
                 )
             )
         return slots, baseline_y1

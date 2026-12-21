@@ -1,4 +1,4 @@
-"""Windows PlatformAdapter extension point (Win32 PrintWindow + PostMessage/SendMessage + GetLastInputInfo)."""
+"""Windows PlatformAdapter extension point (Win32 PrintWindow + PostMessage/SendMessage)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,6 @@ from .base import CapturedSurfaceFrame, PlatformAdapter, TargetSurface
 
 
 class WindowsPlatformAdapter(PlatformAdapter):
-    """Reserved Windows adapter implementing `PlatformAdapter` (for Win32 / UnityWndClass / WeChat PC)."""
-
     platform_name = "windows"
 
     def list_surfaces(self) -> list[TargetSurface]:
@@ -35,5 +33,8 @@ class WindowsPlatformAdapter(PlatformAdapter):
         double_click: bool = False,
         restore_cursor: bool = True,
         abort_if_human_active_within: float = 0.45,
+        hold_ms: int | None = None,
+        move_steps: int = 3,
+        background_only: bool = False,
     ) -> tuple[float, float]:
-        raise NotImplementedError("WindowsPlatformAdapter: wire SendMessage WM_LBUTTONDOWN / WM_LBUTTONUP.")
+        raise NotImplementedError("WindowsPlatformAdapter: wire PostMessage WM_LBUTTONDOWN / WM_LBUTTONUP.")

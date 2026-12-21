@@ -71,7 +71,8 @@ class OcrSpan:
 class HumanInputState:
     """OS-agnostic physical human input & window visibility telemetry for non-fighting human takeover."""
 
-    idle_seconds: float = 999.0                      # Seconds since last genuine human mouse/keyboard/touch activity
+    idle_seconds: float = 999.0                      # Seconds since any global physical mouse/keyboard activity
+    game_click_idle_seconds: float = 999.0           # Seconds since human explicitly CLICKED inside target game surface
     cursor_xy: tuple[float, float] = (0.0, 0.0)      # Current logical cursor position
     cursor_in_surface: bool = False                  # True if cursor currently hovers inside target surface
     frontmost_is_target: bool = True                 # True if target game window/app is currently active
@@ -111,11 +112,15 @@ class PlatformAdapter(ABC):
         double_click: bool = False,
         restore_cursor: bool = True,
         abort_if_human_active_within: float = 0.45,
+        hold_ms: int | None = None,
+        move_steps: int = 3,
+        background_only: bool = False,
     ) -> tuple[float, float]:
         """Dispatch a left-click / tap at normalized (0.0..1.0, 0.0..1.0) coordinates within `surface`.
 
-        Returns the actual platform coordinates `(x, y)` dispatched, or `(-1.0, -1.0)` if safely
-        aborted due to concurrent human input or window occlusion.
+        When `background_only=True` (supported by ADB and macOS `CGEvent.postToPid`), sends the event
+        directly to the target process/container without moving the host cursor or changing focus.
+        Returns actual coordinates `(x, y)` dispatched, or `(-1.0, -1.0)` if safely aborted.
         """
 
     def ocr_frame(self, frame: CapturedSurfaceFrame) -> list[OcrSpan]:

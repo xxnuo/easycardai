@@ -1,4 +1,8 @@
-"""Android / Redroid (Jetson Thor ARM64 container or USB/Wi-Fi device) PlatformAdapter via ADB."""
+"""Android / Redroid (Jetson Thor ARM64 container or USB/Wi-Fi device) PlatformAdapter via ADB.
+
+Note: Android ADB `input tap` & `screencap` always execute 100% inside the virtual Android display
+buffer without touching the host OS mouse cursor or window focus.
+"""
 
 from __future__ import annotations
 
@@ -119,10 +123,16 @@ class AndroidAdbPlatformAdapter(PlatformAdapter):
         double_click: bool = False,
         restore_cursor: bool = True,
         abort_if_human_active_within: float = 0.45,
+        hold_ms: int | None = None,
+        move_steps: int = 3,
+        background_only: bool = False,
     ) -> tuple[float, float]:
         px = int(round(min(max(norm_x, 0.01), 0.99) * surface.width))
         py = int(round(min(max(norm_y, 0.01), 0.99) * surface.height))
         clicks = 2 if double_click else 1
         for _ in range(clicks):
-            self._adb(surface.surface_id, "shell", "input", "tap", str(px), str(py))
+            if hold_ms and hold_ms >= 35:
+                self._adb(surface.surface_id, "shell", "input", "swipe", str(px), str(py), str(px), str(py), str(hold_ms))
+            else:
+                self._adb(surface.surface_id, "shell", "input", "tap", str(px), str(py))
         return float(px), float(py)

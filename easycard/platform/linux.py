@@ -1,7 +1,4 @@
-"""Linux Desktop (X11 / Wayland) PlatformAdapter extension point.
-
-Note: For Jetson Thor running Android games inside Redroid containers, prefer `AndroidAdbPlatformAdapter`.
-"""
+"""Linux Desktop (X11 / Wayland) PlatformAdapter extension point."""
 
 from __future__ import annotations
 
@@ -11,8 +8,6 @@ from .base import CapturedSurfaceFrame, PlatformAdapter, TargetSurface
 
 
 class LinuxPlatformAdapter(PlatformAdapter):
-    """Reserved Linux desktop window adapter (X11 XGetImage/xdotool or Wayland PipeWire/ydotool)."""
-
     platform_name = "linux"
 
     def list_surfaces(self) -> list[TargetSurface]:
@@ -38,5 +33,8 @@ class LinuxPlatformAdapter(PlatformAdapter):
         double_click: bool = False,
         restore_cursor: bool = True,
         abort_if_human_active_within: float = 0.45,
+        hold_ms: int | None = None,
+        move_steps: int = 3,
+        background_only: bool = False,
     ) -> tuple[float, float]:
         raise NotImplementedError("LinuxPlatformAdapter: wire XTestFakeButtonEvent / ydotool.")

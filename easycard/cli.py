@@ -30,10 +30,14 @@ def _cmd_control(args: argparse.Namespace) -> int:
             data = {}
     if args.mode is not None:
         data["mode"] = args.mode
+    if args.pacing is not None:
+        data["pacing"] = args.pacing
     if args.yield_seconds is not None:
         data["human_yield_seconds"] = float(args.yield_seconds)
     if args.continuous is not None:
         data["continuous_games"] = args.continuous == "on"
+    if args.bg_mode is not None:
+        data["background_click_mode"] = args.bg_mode
     if args.reload:
         data["reload"] = True
     _atomic_write_json(ctrl_path, data)
@@ -89,6 +93,7 @@ def _build_runner(args: argparse.Namespace, mode: str) -> tuple[HlddzAutomationR
         confirm_frames=args.confirm_frames,
         use_system_ocr=not args.no_ocr,
         human_yield_seconds=args.yield_seconds,
+        pacing=args.pacing,
         continuous_games=not args.single_game,
     )
     runner = HlddzAutomationRunner(
@@ -125,7 +130,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="easycard",
-        description="EasyCardAI — 跨平台《欢乐斗地主》极速反应式视觉对弈、无感人工接管与实盘训练采集底座",
+        description="EasyCardAI — 跨平台《欢乐斗地主》拟人微操视觉对弈、后台不抢鼠与实盘训练采集底座",
     )
     p.add_argument(
         "--platform",
@@ -136,12 +141,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_daemon)
     sub = p.add_subparsers(dest="command")
 
-    p_daemon = sub.add_parser("daemon", help="零配置一键启动全自动守护进程（常驻极速抓拍+无感人工接管+代码热重载）")
+    p_daemon = sub.add_parser("daemon", help="零配置一键启动全自动守护进程（拟人思考抖动+仅点游戏窗接管+代码热重载）")
     p_daemon.set_defaults(func=_cmd_daemon)
 
-    p_ctrl = sub.add_parser("control", help="运行中实时热切换模式 (auto / assist / pause / stop) 或调整人工避让秒数")
+    p_ctrl = sub.add_parser("control", help="运行中实时热切换模式、拟人节奏或后台点击策略")
     p_ctrl.add_argument("--mode", choices=["auto", "assist", "pause", "stop"], default=None, help="切换运行模式")
-    p_ctrl.add_argument("--yield-seconds", type=float, default=None, help="检测到人工鼠标/键盘操作后自动避让秒数")
+    p_ctrl.add_argument("--pacing", choices=["fast", "natural", "cautious"], default=None, help="拟人思考与点击节奏档位")
+    p_ctrl.add_argument("--yield-seconds", type=float, default=None, help="玩家点击游戏界面后自动避让秒数")
+    p_ctrl.add_argument("--bg-mode", choices=["auto", "post_to_pid", "cursor"], default=None, help="后台点击投递策略")
     p_ctrl.add_argument("--continuous", choices=["on", "off"], default=None, help="是否自动开下一局")
     p_ctrl.add_argument("--reload", action="store_true", help="触发运行中的守护进程热重启")
     p_ctrl.set_defaults(func=_cmd_control)
@@ -157,28 +164,24 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--checkpoint", default=None, help="自研模型权重路径 (当 --agent=tinylm 时必填)")
     common.add_argument("--device", default="cpu", help="PyTorch 推理设备 (cpu / cuda / mps)")
     common.add_argument("--yolo-conf", type=float, default=0.54, help="YOLO 扑克牌检测置信度阈值")
-    common.add_argument("--no-ocr", action="store_true", help="禁用系统原生 OCR（默认开启内存融合极速 OCR）")
-    common.add_argument("--yield-seconds", type=float, default=4.0, help="人工操作鼠标/键盘后自动让出控制权的秒数")
+    common.add_argument("--no-ocr", action="store_true", help="禁用系统原生 OCR")
+    common.add_argument("--pacing", default="natural", choices=["fast", "natural", "cautious"], help="拟人思考与多点操作节奏")
+    common.add_argument("--yield-seconds", type=float, default=5.0, help="玩家明确点击游戏窗口后让出控制权的秒数")
     common.add_argument("--interval", type=float, default=0.08, help="对局活跃态视觉轮询间隔秒数")
     common.add_argument("--confirm-frames", type=int, default=2, help="对手出牌稳定确认帧数")
     common.add_argument("--single-game", action="store_true", help="只打完一局即自动停止")
     common.add_argument(
         "--trajectory-out",
         default=str(DEFAULT_TRAJECTORY_FILE),
-        help="实盘轨迹 JSONL 保存路径 (用于后续自博弈+真人循环训练)",
+        help="实盘轨迹 JSONL 保存路径",
     )
 
-    p_insp = sub.add_parser("inspect", parents=[common], help="单帧抓拍诊断：识别当前窗口牌面与全状态并输出标注图")
+    p_insp = sub.add_parser("inspect", parents=[common], help="单帧抓拍诊断")
     p_insp.add_argument("--out", default="runs/inspect_annotated.png", help="标注诊断图输出路径")
     p_insp.set_defaults(func=_cmd_inspect)
 
-    p_run = sub.add_parser("run", parents=[common], help="启动实时辅助推荐 (assist) 或全自动打牌对弈 (auto)")
-    p_run.add_argument(
-        "--mode",
-        default="assist",
-        choices=["assist", "auto"],
-        help="assist=只看牌推荐并采集真人牌谱(不点鼠标); auto=全自动对弈并在检测到真人动鼠标时自动让权",
-    )
+    p_run = sub.add_parser("run", parents=[common], help="启动实时辅助推荐 (assist) 或全自动拟人对弈 (auto)")
+    p_run.add_argument("--mode", default="assist", choices=["assist", "auto"])
     p_run.set_defaults(func=_cmd_run)
 
     return p

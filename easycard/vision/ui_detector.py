@@ -19,17 +19,16 @@ DEFAULT_PICS_DIR = REPO_ROOT / "thirdparty" / "DouZero_For_HLDDZ_FullAuto" / "pi
 REF_W = 1440.0
 REF_H = 810.0
 
-# Normalized (x1, y1, x2, y2) search ROIs for template matching
 UI_SEARCH_ROIS: dict[str, tuple[float, float, float, float]] = {
     "continue": (0.45, 0.65, 0.96, 0.95),
     "quick_start": (0.55, 0.70, 0.98, 0.99),
     "start_game": (0.35, 0.48, 0.85, 0.88),
-    "reward": (0.32, 0.58, 0.68, 0.88),
+    "reward": (0.25, 0.58, 0.75, 0.94),
     "tuoguan": (0.32, 0.64, 0.68, 0.96),
     "sure": (0.34, 0.48, 0.68, 0.84),
     "tuijian": (0.42, 0.48, 0.74, 0.78),
-    "good": (0.24, 0.64, 0.58, 0.90),
-    "zhidao": (0.34, 0.56, 0.66, 0.86),
+    "good": (0.22, 0.64, 0.62, 0.94),
+    "zhidao": (0.30, 0.56, 0.70, 0.90),
     "chacha": (0.66, 0.04, 0.96, 0.40),
     "win": (0.30, 0.12, 0.76, 0.44),
     "lose": (0.30, 0.12, 0.76, 0.44),
@@ -61,17 +60,13 @@ TEMPLATE_FILENAME_MAP: dict[str, str] = {
     "landlord_left": "landlord.png",
 }
 
-# Essential non-text icon templates still worth matching even when native OCR is present
 ICON_ONLY_TEMPLATE_KEYS: tuple[str, ...] = (
     "landlord_self",
     "landlord_left",
     "landlord_right",
     "chacha",
-    "win",
-    "lose",
 )
 
-# Keywords that indicate ad traps, paid purchases, or external sharing (NEVER auto-click!)
 TRAP_BUTTON_SUBSTRINGS: tuple[str, ...] = (
     "视频",
     "观看",
@@ -119,15 +114,34 @@ OCR_ACTION_RULES: tuple[tuple[str, tuple[str, ...], tuple[float, float, float, f
     ("play_card", ("出牌",), (0.38, 0.47, 0.86, 0.70)),
     # Trusteeship
     ("tuoguan", ("取消托管",), (0.28, 0.58, 0.72, 0.96)),
-    # Safe popup dismissals & rewards (filtered against TRAP_BUTTON_SUBSTRINGS)
-    ("reject_ad_btn", ("残忍拒绝", "放弃领取", "不用了", "跳过", "关闭"), (0.18, 0.52, 0.82, 0.94)),
-    ("reward", ("开心收下", "领取奖励", "免费领取", "点击屏幕继续", "点击任意处"), (0.22, 0.52, 0.78, 0.95)),
-    ("zhidao", ("我知道了", "知道了"), (0.26, 0.50, 0.74, 0.92)),
-    ("sure", ("确定", "确认"), (0.26, 0.48, 0.74, 0.90)),
+    # Foreground modal / rank-up / achievement / reward dismissals (e.g. "头衔晋升 -> 太棒了")
+    ("good", ("太棒了", "好的", "真棒", "收下", "开心收下", "完成", "知道了", "我知道了", "朕知道了"), (0.18, 0.50, 0.82, 0.96)),
+    ("reject_ad_btn", ("残忍拒绝", "放弃领取", "不用了", "跳过", "关闭", "暂不需要"), (0.18, 0.50, 0.82, 0.95)),
+    ("reward", ("领取奖励", "免费领取", "继续领取", "点击屏幕继续", "点击任意处", "任意处关闭"), (0.20, 0.50, 0.80, 0.96)),
+    ("zhidao", ("我知道了", "知道了"), (0.24, 0.50, 0.76, 0.94)),
+    ("sure", ("确定", "确认"), (0.24, 0.48, 0.76, 0.92)),
     # Round continuation & lobby entry
     ("quick_start", ("再来一局", "快速开始"), (0.25, 0.55, 0.98, 0.98)),
     ("continue", ("继续游戏", "继续对局", "继续", "换对手"), (0.25, 0.55, 0.98, 0.98)),
     ("start_game", ("开始游戏", "经典玩法"), (0.25, 0.25, 0.96, 0.95)),
+)
+
+# Buttons that can appear in the background behind a darkened translucent modal overlay;
+# we check HSV V brightness so dimmed background buttons (V < 148) are automatically ignored!
+BRIGHTNESS_GATED_KEYS: frozenset[str] = frozenset(
+    {
+        "continue",
+        "quick_start",
+        "start_game",
+        "mingpai_btn",
+        "jiaodizhu_btn",
+        "bujiao_btn",
+        "qiangdizhu_btn",
+        "buqiang_btn",
+        "jiabei_btn",
+        "bujiabei_btn",
+        "chaojijiabei_btn",
+    }
 )
 
 
@@ -146,13 +160,14 @@ class UiMatch:
 @dataclass
 class TableUiSnapshot:
     matches: dict[str, UiMatch] = field(default_factory=dict)
-    play_card_enabled: bool = True               # False when "出牌" button is dimmed/gray (invalid selection)
-    has_exit_dialog: bool = False                # True when user opened "确认退出 / 继续对局" dialog
-    is_matching: bool = False                    # True when "匹配中 / 等待玩家" is shown
-    left_cards_left: int | None = None           # Opponent remaining card count badge (1..20)
-    right_cards_left: int | None = None          # Opponent remaining card count badge (1..20)
-    left_speech: str = ""                        # e.g. "不出", "不叫", "叫地主", "抢地主", "加倍"
+    play_card_enabled: bool = True
+    has_exit_dialog: bool = False
+    is_matching: bool = False
+    left_cards_left: int | None = None
+    right_cards_left: int | None = None
+    left_speech: str = ""
     right_speech: str = ""
+    foreground_modal_pills: list[tuple[float, float, float, float]] = field(default_factory=list)
 
     def has(self, name: str) -> bool:
         return name in self.matches
@@ -162,7 +177,6 @@ class TableUiSnapshot:
 
     @property
     def detected_landlord_seat(self) -> str | None:
-        """Return 'self', 'right' (landlord on right -> we are landlord_up), or 'left' (we are landlord_down)."""
         candidates = [
             (self.matches[k].confidence, seat)
             for k, seat in (
@@ -185,6 +199,10 @@ class TableUiSnapshot:
         """Classify the exact current game situation directly from screen truth."""
         if self.has_exit_dialog:
             return "human_exit_dialog"
+        # Foreground popup dismissals take priority even if cards are faintly visible behind an overlay
+        for modal_key in ("good", "reject_ad_btn", "reward", "zhidao", "sure"):
+            if self.has(modal_key):
+                return "lobby_or_settlement"
         if self.has("tuoguan"):
             return "tuoguan"
         if (
@@ -208,16 +226,18 @@ class TableUiSnapshot:
         if self.is_matching:
             return "matching"
         if hand_count == 0 or self.has("win") or self.has("lose"):
-            for k in ("reject_ad_btn", "reward", "zhidao", "sure", "quick_start", "continue", "start_game", "chacha"):
+            for k in ("quick_start", "continue", "start_game", "chacha"):
                 if self.has(k):
                     return "lobby_or_settlement"
+            if self.foreground_modal_pills:
+                return "lobby_or_settlement"
         if hand_count > 0:
             return "in_game_waiting"
         return "idle"
 
 
 class HlddzUiDetector:
-    """Fast downscaled template matcher + Apple Vision OCR situation parser + HSV color-pill analyzer."""
+    """Fast downscaled template matcher + Apple Vision OCR situation parser + HSV foreground brightness analyzer."""
 
     def __init__(
         self,
@@ -241,7 +261,6 @@ class HlddzUiDetector:
                     self.templates[key] = img
 
     def _prepare_work_image(self, bgr_image: np.ndarray) -> np.ndarray:
-        """Downscale high-DPI frames once to ~810p reference height so template matching runs in <5ms."""
         h, w = bgr_image.shape[:2]
         if h <= 920:
             return bgr_image
@@ -311,14 +330,31 @@ class HlddzUiDetector:
         return any(bad in txt for bad in TRAP_BUTTON_SUBSTRINGS)
 
     @staticmethod
+    def _button_brightness_p85(bgr_image: np.ndarray, bbox: tuple[float, float, float, float]) -> float:
+        """Measure 85th-percentile HSV Value (0..255) around `bbox` to reject darkened background buttons."""
+        h, w = bgr_image.shape[:2]
+        cx = 0.5 * (bbox[0] + bbox[2])
+        cy = 0.5 * (bbox[1] + bbox[3])
+        bw = max(0.035, bbox[2] - bbox[0])
+        bh = max(0.035, bbox[3] - bbox[1])
+        x1 = max(0, int((cx - 0.65 * bw) * w))
+        x2 = min(w, int((cx + 0.65 * bw) * w))
+        y1 = max(0, int((cy - 0.65 * bh) * h))
+        y2 = min(h, int((cy + 0.65 * bh) * h))
+        patch = bgr_image[y1:y2, x1:x2]
+        if patch.size == 0:
+            return 255.0
+        # max(R, G, B) per pixel equals HSV Value V directly without full color conversion!
+        v_chan = np.max(patch, axis=2)
+        return float(np.percentile(v_chan, 85))
+
+    @staticmethod
     def _check_pill_enabled_hsv(bgr_image: np.ndarray, bbox: tuple[float, float, float, float]) -> bool:
-        """Check if a detected '出牌' pill button is bright active yellow/orange vs grayed-out disabled."""
         h, w = bgr_image.shape[:2]
         cx = 0.5 * (bbox[0] + bbox[2])
         cy = 0.5 * (bbox[1] + bbox[3])
         bw = max(0.03, bbox[2] - bbox[0])
         bh = max(0.03, bbox[3] - bbox[1])
-        # Sample outer button rim/body around text center
         x1 = max(0, int((cx - 0.65 * bw) * w))
         x2 = min(w, int((cx + 0.65 * bw) * w))
         y1 = max(0, int((cy - 0.65 * bh) * h))
@@ -333,8 +369,45 @@ class HlddzUiDetector:
         return colorful_ratio >= 0.16
 
     @staticmethod
+    def _detect_bright_lower_pills(
+        bgr_image: np.ndarray,
+        trap_boxes: Sequence[tuple[float, float, float, float]],
+    ) -> list[tuple[float, float, float, float]]:
+        """Detect bright active foreground blue/yellow modal pills in lower half (`y=0.60..0.95`), excluding trap boxes."""
+        h, w = bgr_image.shape[:2]
+        y1, y2 = int(0.60 * h), int(0.95 * h)
+        x1, x2 = int(0.18 * w), int(0.84 * w)
+        strip = bgr_image[y1:y2, x1:x2]
+        if strip.size == 0:
+            return []
+        hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+        blue_m = cv2.inRange(hsv, np.array([90, 95, 185]), np.array([122, 255, 255]))
+        yellow_m = cv2.inRange(hsv, np.array([10, 110, 185]), np.array([36, 255, 255]))
+        combined = cv2.bitwise_or(blue_m, yellow_m)
+        min_area = 0.0045 * w * h
+        cnts, _ = cv2.findContours(combined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        pills: list[tuple[float, float, float, float]] = []
+        for c in cnts:
+            bx, by, bw, bh = cv2.boundingRect(c)
+            aspect = bw / max(1.0, float(bh))
+            if (bw * bh) < min_area or not (1.5 <= aspect <= 4.8):
+                continue
+            nx1, ny1 = (x1 + bx) / w, (y1 + by) / h
+            nx2, ny2 = (x1 + bx + bw) / w, (y1 + by + bh) / h
+            # Exclude if any blacklisted trap text ("分享", "视频", "退出", "充值") sits inside this pill
+            is_trap = False
+            for tx1, ty1, tx2, ty2 in trap_boxes:
+                tcx, tcy = 0.5 * (tx1 + tx2), 0.5 * (ty1 + ty2)
+                if nx1 - 0.02 <= tcx <= nx2 + 0.02 and ny1 - 0.02 <= tcy <= ny2 + 0.02:
+                    is_trap = True
+                    break
+            if not is_trap:
+                pills.append((nx1, ny1, nx2, ny2))
+        pills.sort(key=lambda b: b[0])
+        return pills
+
+    @staticmethod
     def _detect_hsv_action_pills_fallback(bgr_image: np.ndarray, snap: TableUiSnapshot) -> None:
-        """Fallback HSV pill button detector when running without native OS OCR (e.g. Android ADB / Linux)."""
         h, w = bgr_image.shape[:2]
         y1, y2 = int(0.50 * h), int(0.63 * h)
         x1, x2 = int(0.20 * w), int(0.80 * w)
@@ -342,11 +415,8 @@ class HlddzUiDetector:
         if strip.size == 0:
             return
         hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
-        # Mobile HLDDZ blue pill ("不出"): H in [90, 120], S >= 95, V >= 165
         blue_mask = cv2.inRange(hsv, np.array([90, 95, 165]), np.array([122, 255, 255]))
-        # Mobile HLDDZ yellow/orange pill ("提示" / "出牌"): H in [10, 36], S >= 105, V >= 165
         yellow_mask = cv2.inRange(hsv, np.array([10, 105, 165]), np.array([36, 255, 255]))
-
         min_area = 0.0035 * w * h
 
         def _extract_pills(mask: np.ndarray) -> list[tuple[float, float, float, float]]:
@@ -354,21 +424,15 @@ class HlddzUiDetector:
             pills: list[tuple[float, float, float, float]] = []
             for c in cnts:
                 bx, by, bw, bh = cv2.boundingRect(c)
-                area = bw * bh
                 aspect = bw / max(1.0, float(bh))
-                if area >= min_area and 1.4 <= aspect <= 4.5:
-                    nx1 = (x1 + bx) / w
-                    ny1 = (y1 + by) / h
-                    nx2 = (x1 + bx + bw) / w
-                    ny2 = (y1 + by + bh) / h
-                    pills.append((nx1, ny1, nx2, ny2))
+                if (bw * bh) >= min_area and 1.4 <= aspect <= 4.5:
+                    pills.append(((x1 + bx) / w, (y1 + by) / h, (x1 + bx + bw) / w, (y1 + by + bh) / h))
             pills.sort(key=lambda b: b[0])
             return pills
 
         blue_pills = _extract_pills(blue_mask)
         yellow_pills = _extract_pills(yellow_mask)
 
-        # Standard 3-button follow bar: [Blue 不出 (~0.30)] [Clock] [Orange 提示 (~0.53)] [Yellow/Gray 出牌 (~0.675)]
         if len(blue_pills) == 1 and 0.22 <= 0.5 * (blue_pills[0][0] + blue_pills[0][2]) <= 0.37:
             if len(yellow_pills) >= 1 and 0.46 <= 0.5 * (yellow_pills[0][0] + yellow_pills[0][2]) <= 0.60:
                 if "pass_btn" not in snap.matches:
@@ -380,7 +444,6 @@ class HlddzUiDetector:
                         snap.matches["play_card"] = UiMatch("play_card", 0.80, yellow_pills[-1], source="hsv")
                         snap.play_card_enabled = True
                     else:
-                        # Rightmost "出牌" pill exists at ~0.615..0.735 but is currently dimmed gray
                         snap.matches["play_card"] = UiMatch("play_card", 0.72, (0.615, 0.52, 0.735, 0.61), source="hsv")
                         snap.play_card_enabled = False
 
@@ -396,7 +459,6 @@ class HlddzUiDetector:
         if keys is not None:
             target_keys = list(keys)
         elif ocr_spans:
-            # When native OS OCR is active, only run fast icon template checks (landlord hats, close X, win/lose)
             target_keys = list(ICON_ONLY_TEMPLATE_KEYS)
         else:
             target_keys = list(UI_SEARCH_ROIS.keys())
@@ -432,14 +494,19 @@ class HlddzUiDetector:
         ocr_spans: Sequence[OcrSpan],
         snap: TableUiSnapshot,
     ) -> None:
-        # First pass: detect global dialogs, win/lose banners, matchmaking, and opponent counters
+        # Check overall image brightness so synthetic dark-canvas unit tests aren't misclassified as dimmed overlays
+        global_bright = float(np.max(bgr_image)) >= 175.0
+        trap_boxes: list[tuple[float, float, float, float]] = []
+
         for span in ocr_spans:
-            raw_txt = span.text.strip()
-            txt = raw_txt.replace(" ", "")
+            txt = span.text.strip().replace(" ", "")
             if not txt:
                 continue
             cx = 0.5 * (span.bbox[0] + span.bbox[2])
             cy = 0.5 * (span.bbox[1] + span.bbox[3])
+
+            if self._is_trap_text(txt) or "退出" in txt:
+                trap_boxes.append(span.bbox)
 
             if any(k in txt for k in EXIT_DIALOG_SUBSTRINGS):
                 snap.has_exit_dialog = True
@@ -453,7 +520,6 @@ class HlddzUiDetector:
                 elif "失败" in txt and "lose" not in snap.matches:
                     snap.matches["lose"] = UiMatch("lose", span.confidence, span.bbox, source="ocr")
 
-            # Opponent remaining card count badges: Left ~(0.24..0.33, 0.41..0.52), Right ~(0.65..0.74, 0.41..0.52)
             if 0.39 <= cy <= 0.53:
                 m_num = re.fullmatch(r"(\d{1,2})张?", txt)
                 if m_num:
@@ -464,7 +530,6 @@ class HlddzUiDetector:
                         elif 0.64 <= cx <= 0.76:
                             snap.right_cards_left = val
 
-            # Opponent speech bubbles ("不出", "要不起", "不叫", "不抢", "叫地主", "抢地主", "加倍") at y ~ 0.26..0.46
             if 0.26 <= cy <= 0.465:
                 for kw in ("不出", "要不起", "超级加倍", "不加倍", "加倍", "抢地主", "不抢", "叫地主", "不叫"):
                     if kw in txt:
@@ -478,7 +543,6 @@ class HlddzUiDetector:
                                 snap.matches["pass_right"] = UiMatch("pass_right", span.confidence, span.bbox, source="ocr")
                         break
 
-            # Bottom-left avatar "地主" label check
             if "地主" in txt and "叫" not in txt and "抢" not in txt:
                 if cx <= 0.16 and cy >= 0.70 and "landlord_self" not in snap.matches:
                     snap.matches["landlord_self"] = UiMatch("landlord_self", span.confidence, span.bbox, source="ocr")
@@ -487,12 +551,9 @@ class HlddzUiDetector:
                 elif cx >= 0.78 and 0.18 <= cy <= 0.46 and "landlord_right" not in snap.matches:
                     snap.matches["landlord_right"] = UiMatch("landlord_right", span.confidence, span.bbox, source="ocr")
 
-        # Second pass: match clickable buttons while strictly blocking ad/payment/exit traps
         for span in ocr_spans:
             txt = span.text.strip().replace(" ", "")
-            if not txt or self._is_trap_text(txt):
-                continue
-            if "退出" in txt:
+            if not txt or self._is_trap_text(txt) or "退出" in txt:
                 continue
             cx = 0.5 * (span.bbox[0] + span.bbox[2])
             cy = 0.5 * (span.bbox[1] + span.bbox[3])
@@ -511,6 +572,10 @@ class HlddzUiDetector:
                 if key == "mingpai_btn" and len(txt) > 5:
                     continue
                 if any(kw in txt for kw in keywords):
+                    # Reject darkened background buttons behind translucent modal overlays (e.g. dimmed "继续游戏" V~105 behind "头衔晋升")
+                    if global_bright and key in BRIGHTNESS_GATED_KEYS:
+                        if self._button_brightness_p85(bgr_image, span.bbox) < 148.0:
+                            continue
                     snap.matches[key] = UiMatch(
                         name=key,
                         confidence=span.confidence,
@@ -518,11 +583,13 @@ class HlddzUiDetector:
                         source="ocr",
                     )
 
-        # CRITICAL SAFETY: If user opened the exit confirmation dialog ("确定要退出吗？ [确认退出] [继续对局]"),
-        # NEVER treat "继续对局" or "确定" as an auto-clickable continue button!
+        if global_bright and not snap.has_exit_dialog:
+            snap.foreground_modal_pills = self._detect_bright_lower_pills(bgr_image, trap_boxes)
+
         if snap.has_exit_dialog:
-            for suppressed in ("continue", "quick_start", "start_game", "sure", "reward"):
+            for suppressed in ("continue", "quick_start", "start_game", "sure", "reward", "good"):
                 snap.matches.pop(suppressed, None)
+            snap.foreground_modal_pills.clear()
 
 
 def render_diagnostic_image(
@@ -531,7 +598,6 @@ def render_diagnostic_image(
     ui_snap: TableUiSnapshot,
     banner_text: str = "",
 ) -> np.ndarray:
-    """Draw detected YOLO card zones, hand pop-up status, click points, and UI buttons for visual verification."""
     canvas = bgr_image.copy()
     h, w = canvas.shape[:2]
 

@@ -22,12 +22,12 @@ struct WindowRecord: Codable {
 struct OcrItem: Codable {
     let text: String
     let confidence: Float
-    // Normalized [x1, y1, x2, y2] in top-left image coordinates (0..1)
     let bbox: [Double]
 }
 
 struct HumanInputRecord: Codable {
     let idle_seconds: Double
+    let game_click_idle_seconds: Double
     let cursor_x: Double
     let cursor_y: Double
     let cursor_in_surface: Bool
@@ -52,6 +52,7 @@ struct ClickResponse: Codable {
     let ok: Bool
     let aborted_human: Bool
     let occluded: Bool
+    let mode: String
     let x: Double
     let y: Double
 }
@@ -78,6 +79,9 @@ struct RpcCommand: Codable {
     let double_click: Bool?
     let restore_cursor: Bool?
     let abort_human_within: Double?
+    let hold_ms: Int?
+    let move_steps: Int?
+    let background_only: Bool?
     let prompt: Bool?
 }
 
@@ -141,10 +145,29 @@ func findWindow(windowId: Int?, query: String?, windows preloaded: [WindowRecord
     return nil
 }
 
-/// Hardware human-activity & Z-order occlusion tracker using official CoreGraphics HID APIs.
+func isPointOccludedByOtherWindow(x: Double, y: Double, targetWin: WindowRecord?, windows: [WindowRecord]) -> Bool {
+    guard let win = targetWin else { return false }
+    for w in windows {
+        if w.id == win.id {
+            return false
+        }
+        if w.pid == win.pid {
+            continue
+        }
+        if x >= w.x && x <= (w.x + w.width) && y >= w.y && y <= (w.y + w.height) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Hardware human-activity & explicit game-click tracker.
+/// Separating `game_click_idle_seconds` from global `idle_seconds` allows the user to freely
+/// type and browse in other Mac apps while ONLY triggering human takeover when they explicitly click the game window!
 final class HumanActivityMonitor {
     private var initialized: Bool = false
-    private var lastHumanTime: Double = CFAbsoluteTimeGetCurrent() - 30.0
+    private var lastGlobalHumanTime: Double = CFAbsoluteTimeGetCurrent() - 30.0
+    private var lastGameClickHumanTime: Double = CFAbsoluteTimeGetCurrent() - 600.0
     private var lastBotTime: Double = 0.0
     private var lastObservedCursor: CGPoint? = nil
 
@@ -154,17 +177,8 @@ final class HumanActivityMonitor {
         if initialized { return }
         initialized = true
         let now = CFAbsoluteTimeGetCurrent()
-        let initialIdle = min(
-            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved),
-            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown),
-            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown),
-            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .scrollWheel)
-        )
-        if initialIdle >= 0 && initialIdle < 3600 {
-            self.lastHumanTime = now - initialIdle
-        } else {
-            self.lastHumanTime = now - 30.0
-        }
+        self.lastGlobalHumanTime = now - 30.0
+        self.lastGameClickHumanTime = now - 600.0
         self.lastObservedCursor = CGEvent(source: nil)?.location
     }
 
@@ -172,9 +186,11 @@ final class HumanActivityMonitor {
         lastBotTime = CFAbsoluteTimeGetCurrent()
     }
 
-    func markBotEventEnd(expectedCursor: CGPoint) {
+    func markBotEventEnd(expectedCursor: CGPoint?) {
         lastBotTime = CFAbsoluteTimeGetCurrent()
-        lastObservedCursor = expectedCursor
+        if let exp = expectedCursor {
+            lastObservedCursor = exp
+        }
     }
 
     func poll(targetWin: WindowRecord?, windows preloaded: [WindowRecord]? = nil) -> HumanInputRecord {
@@ -182,6 +198,7 @@ final class HumanActivityMonitor {
         if wins.isEmpty {
             return HumanInputRecord(
                 idle_seconds: 999.0,
+                game_click_idle_seconds: 999.0,
                 cursor_x: 0.0,
                 cursor_y: 0.0,
                 cursor_in_surface: false,
@@ -193,54 +210,12 @@ final class HumanActivityMonitor {
         ensureInitialized()
         let now = CFAbsoluteTimeGetCurrent()
         let cur = CGEvent(source: nil)?.location ?? .zero
+        let sinceBot = now - lastBotTime
 
         var btnMask = 0
         if CGEventSource.buttonState(.hidSystemState, button: .left) { btnMask |= 1 }
         if CGEventSource.buttonState(.hidSystemState, button: .right) { btnMask |= 2 }
         if CGEventSource.buttonState(.hidSystemState, button: .center) { btnMask |= 4 }
-
-        // 1. Events the bot NEVER emits (keyboard, right-click, drag, scroll) -> 100% physical human
-        let nonBotIdle = min(
-            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown),
-            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .rightMouseDown),
-            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .scrollWheel),
-            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDragged),
-            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .otherMouseDown)
-        )
-        if nonBotIdle >= 0 && (now - nonBotIdle) > lastHumanTime {
-            lastHumanTime = now - nonBotIdle
-        }
-
-        // 2. Physical button held down outside bot click
-        let sinceBot = now - lastBotTime
-        if btnMask != 0 && sinceBot > 0.10 {
-            lastHumanTime = now
-        }
-
-        // 3. Cursor displacement delta not caused by our bot
-        if let prev = lastObservedCursor {
-            let dist = hypot(cur.x - prev.x, cur.y - prev.y)
-            if dist > 4.0 && sinceBot > 0.08 {
-                lastHumanTime = now
-            }
-        }
-        lastObservedCursor = cur
-
-        // 4. Pointer move / left-click occurring strictly after our last bot click settled
-        if sinceBot > 0.22 {
-            let ptrIdle = min(
-                CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved),
-                CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown)
-            )
-            if ptrIdle >= 0 {
-                let evtTime = now - ptrIdle
-                if evtTime > (lastBotTime + 0.16) && evtTime > lastHumanTime {
-                    lastHumanTime = evtTime
-                }
-            }
-        }
-
-        let idleSec = max(0.0, now - lastHumanTime)
 
         var cursorInSurface = false
         var frontmostIsTarget = true
@@ -251,11 +226,9 @@ final class HumanActivityMonitor {
                 cur.x >= win.x && cur.x <= (win.x + win.width) &&
                 cur.y >= win.y && cur.y <= (win.y + win.height)
             )
-            let wins = preloaded ?? listWindowsCG()
             if let firstNormal = wins.first(where: { $0.width >= 200 && $0.height >= 150 }) {
                 frontmostIsTarget = (firstNormal.pid == win.pid)
             }
-            // Check Z-order windows listed ABOVE our target window for significant overlap on the core play area
             let coreX1 = win.x + 0.12 * win.width
             let coreY1 = win.y + 0.12 * win.height
             let coreX2 = win.x + 0.88 * win.width
@@ -263,19 +236,14 @@ final class HumanActivityMonitor {
             let coreArea = max(1.0, (coreX2 - coreX1) * (coreY2 - coreY1))
 
             for w in wins {
-                if w.id == win.id {
-                    break
-                }
-                if w.pid == win.pid {
-                    continue
-                }
+                if w.id == win.id { break }
+                if w.pid == win.pid { continue }
                 let ix1 = max(coreX1, w.x)
                 let iy1 = max(coreY1, w.y)
                 let ix2 = min(coreX2, w.x + w.width)
                 let iy2 = min(coreY2, w.y + w.height)
                 if ix2 > ix1 && iy2 > iy1 {
-                    let interArea = (ix2 - ix1) * (iy2 - iy1)
-                    if interArea / coreArea > 0.08 {
+                    if ((ix2 - ix1) * (iy2 - iy1)) / coreArea > 0.12 {
                         surfaceOccluded = true
                         break
                     }
@@ -283,8 +251,49 @@ final class HumanActivityMonitor {
             }
         }
 
+        // Check if cursor sits on an UNOCCLUDED part of the game window (so clicking an overlapping Chrome window on top of the game does NOT count as clicking the game!)
+        let cursorDirectlyOnGame = cursorInSurface && !isPointOccludedByOtherWindow(x: Double(cur.x), y: Double(cur.y), targetWin: targetWin, windows: wins)
+
+        // 1. Track explicit human clicks/drags strictly ON the game window!
+        if sinceBot > 0.12 {
+            if btnMask != 0 && cursorDirectlyOnGame {
+                lastGameClickHumanTime = now
+                lastGlobalHumanTime = now
+            } else if cursorDirectlyOnGame {
+                let clickIdle = min(
+                    CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown),
+                    CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .rightMouseDown),
+                    CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDragged)
+                )
+                if clickIdle >= 0 {
+                    let evtTime = now - clickIdle
+                    if evtTime > (lastBotTime + 0.18) && evtTime > lastGameClickHumanTime {
+                        lastGameClickHumanTime = evtTime
+                        lastGlobalHumanTime = max(lastGlobalHumanTime, evtTime)
+                    }
+                }
+            }
+        }
+
+        // 2. Track general Mac activity separately (for cursor-borrow politeness only)
+        if let prev = lastObservedCursor {
+            if hypot(cur.x - prev.x, cur.y - prev.y) > 4.0 && sinceBot > 0.08 {
+                lastGlobalHumanTime = now
+            }
+        }
+        lastObservedCursor = cur
+
+        let nonBotIdle = min(
+            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown),
+            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .scrollWheel)
+        )
+        if nonBotIdle >= 0 && (now - nonBotIdle) > lastGlobalHumanTime {
+            lastGlobalHumanTime = now - nonBotIdle
+        }
+
         return HumanInputRecord(
-            idle_seconds: idleSec,
+            idle_seconds: max(0.0, now - lastGlobalHumanTime),
+            game_click_idle_seconds: max(0.0, now - lastGameClickHumanTime),
             cursor_x: Double(cur.x),
             cursor_y: Double(cur.y),
             cursor_in_surface: cursorInSurface,
@@ -303,7 +312,7 @@ func saveCGImage(_ cgImage: CGImage, to outPath: String, format: String = "jpeg"
         return false
     }
     if useJpeg {
-        let opts: NSDictionary = [kCGImageDestinationLossyCompressionQuality: 0.93]
+        let opts: NSDictionary = [kCGImageDestinationLossyCompressionQuality: 0.92]
         CGImageDestinationAddImage(dest, cgImage, opts)
     } else {
         CGImageDestinationAddImage(dest, cgImage, nil)
@@ -407,7 +416,7 @@ func captureWindowCombined(
     windowId: Int?,
     query: String?,
     outPath: String,
-    maxWidth: Int = 1536,
+    maxWidth: Int = 1360,
     withOCR: Bool = false,
     fastOCR: Bool = false,
     format: String = "jpeg",
@@ -501,37 +510,114 @@ func performClick(
     doubleClick: Bool,
     restoreCursor: Bool,
     abortHumanWithin: Double,
+    holdMs: Int = 46,
+    moveSteps: Int = 3,
+    backgroundOnly: Bool = false,
     humanMonitor: HumanActivityMonitor?
 ) -> ClickResponse {
     let wins = listWindowsCG()
     let targetWin = (windowId != nil) ? wins.first(where: { $0.id == windowId! }) : wins.first(where: { $0.pid == (pid ?? -1) })
+
     if let monitor = humanMonitor {
         let state = monitor.poll(targetWin: targetWin, windows: wins)
-        if abortHumanWithin > 0 && state.idle_seconds < abortHumanWithin {
-            return ClickResponse(ok: false, aborted_human: true, occluded: false, x: x, y: y)
+        // Abort ONLY if human explicitly clicked the game recently OR is currently holding a mouse button down mid-drag
+        if abortHumanWithin > 0 && state.game_click_idle_seconds < abortHumanWithin {
+            return ClickResponse(ok: false, aborted_human: true, occluded: false, mode: "aborted", x: x, y: y)
         }
-        if state.surface_occluded && !activate {
-            return ClickResponse(ok: false, aborted_human: false, occluded: true, x: x, y: y)
-        }
-    }
-
-    let savedCursor = CGEvent(source: nil)?.location
-    humanMonitor?.markBotEventStart()
-
-    if activate, let targetPid = pid, targetPid > 0 {
-        let alreadyFront = (wins.first(where: { $0.width >= 200 && $0.height >= 150 })?.pid == targetPid)
-        if !alreadyFront, let app = NSRunningApplication(processIdentifier: pid_t(targetPid)) {
-            app.activate()
-            usleep(22_000)
+        if !backgroundOnly && state.mouse_buttons_down != 0 {
+            return ClickResponse(ok: false, aborted_human: true, occluded: false, mode: "button_busy", x: x, y: y)
         }
     }
 
     let src = CGEventSource(stateID: .privateState)
     let pt = CGPoint(x: x, y: y)
-    if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-        move.post(tap: .cghidEventTap)
+    let clampedHoldUs = useconds_t(max(20, min(120, holdMs)) * 1000)
+
+    // Mode 1: Pure background process-direct delivery via `CGEvent.postToPid` (ZERO cursor movement, ZERO focus change!)
+    if backgroundOnly, let targetPid = pid, targetPid > 0 {
+        let p = pid_t(targetPid)
+        if let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            mv.postToPid(p)
+        }
+        usleep(6_000)
+        let clicks = doubleClick ? 2 : 1
+        for i in 1...clicks {
+            if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+               let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+                down.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+                up.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+                down.postToPid(p)
+                usleep(clampedHoldUs)
+                up.postToPid(p)
+            }
+            if i < clicks {
+                usleep(useconds_t(Int.random(in: 30_000...55_000)))
+            }
+        }
+        return ClickResponse(ok: true, aborted_human: false, occluded: false, mode: "post_to_pid", x: x, y: y)
     }
-    usleep(8_000)
+
+    // Mode 2: Desktop HID click — verify the exact target pixel `(x, y)` is not covered by another window!
+    if !activate && isPointOccludedByOtherWindow(x: x, y: y, targetWin: targetWin, windows: wins) {
+        return ClickResponse(ok: false, aborted_human: false, occluded: true, mode: "point_occluded", x: x, y: y)
+    }
+
+    let savedCursor = CGEvent(source: nil)?.location
+    let previousFrontApp = NSWorkspace.shared.frontmostApplication
+    humanMonitor?.markBotEventStart()
+
+    let alreadyFront = (wins.first(where: { $0.width >= 200 && $0.height >= 150 })?.pid == (pid ?? -1))
+    var didTemporarilyActivate = false
+    if activate, !alreadyFront, let targetPid = pid, targetPid > 0 {
+        if let app = NSRunningApplication(processIdentifier: pid_t(targetPid)) {
+            app.activate()
+            didTemporarilyActivate = true
+            usleep(22_000)
+        }
+    }
+
+    var savedInsideTarget = false
+    if let saved = savedCursor, let tw = targetWin {
+        savedInsideTarget = (
+            saved.x >= tw.x && saved.x <= (tw.x + tw.width) &&
+            saved.y >= tw.y && saved.y <= (tw.y + tw.height)
+        )
+    }
+
+    let startPt = savedCursor ?? pt
+    let dx = pt.x - startPt.x
+    let dy = pt.y - startPt.y
+    let dist = hypot(dx, dy)
+    // If borrowing cursor briefly while user works outside the game window, keep click snappy & restore instantly;
+    // when cursor is resting inside the game window, use full curved Bezier trajectory!
+    let steps = savedInsideTarget ? max(1, min(8, dist < 6.0 ? 1 : moveSteps)) : 1
+    if steps > 1 {
+        let arcSign: Double = Bool.random() ? 1.0 : -1.0
+        let arcMag = min(14.0, max(2.5, dist * Double.random(in: 0.04...0.11))) * arcSign
+        let nx = -dy / max(1.0, dist)
+        let ny = dx / max(1.0, dist)
+        let ctrl = CGPoint(
+            x: 0.5 * (startPt.x + pt.x) + nx * arcMag,
+            y: 0.5 * (startPt.y + pt.y) + ny * arcMag
+        )
+        for s in 1...steps {
+            let u = Double(s) / Double(steps)
+            let t = u * u * (3.0 - 2.0 * u)
+            let omt = 1.0 - t
+            let mx = omt * omt * startPt.x + 2.0 * omt * t * ctrl.x + t * t * pt.x
+            let my = omt * omt * startPt.y + 2.0 * omt * t * ctrl.y + t * t * pt.y
+            if let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: mx, y: my), mouseButton: .left) {
+                mv.post(tap: .cghidEventTap)
+            }
+            usleep(useconds_t(Int.random(in: 4_500...8_500)))
+        }
+    } else {
+        if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            move.post(tap: .cghidEventTap)
+        }
+        usleep(7_000)
+    }
+
     let clicks = doubleClick ? 2 : 1
     for i in 1...clicks {
         if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
@@ -539,30 +625,31 @@ func performClick(
             down.setIntegerValueField(.mouseEventClickState, value: Int64(i))
             up.setIntegerValueField(.mouseEventClickState, value: Int64(i))
             down.post(tap: .cghidEventTap)
-            usleep(16_000)
+            usleep(clampedHoldUs)
             up.post(tap: .cghidEventTap)
         }
         if i < clicks {
-            usleep(24_000)
+            usleep(useconds_t(Int.random(in: 30_000...55_000)))
         }
     }
 
     var finalCursor = pt
-    if restoreCursor, let saved = savedCursor {
-        // Restore user's cursor if it was parked away from the click location
-        if hypot(saved.x - pt.x, saved.y - pt.y) > 12.0 {
+    if restoreCursor, let saved = savedCursor, !savedInsideTarget {
+        if hypot(saved.x - pt.x, saved.y - pt.y) > 8.0 {
             usleep(6_000)
             if let back = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: saved, mouseButton: .left) {
                 back.post(tap: .cghidEventTap)
                 finalCursor = saved
             }
-        } else {
-            finalCursor = saved
+        }
+        // If we had to briefly activate the game while user was focused on another app outside, hand focus right back!
+        if didTemporarilyActivate, let prevApp = previousFrontApp, prevApp.processIdentifier != pid_t(pid ?? -1) {
+            prevApp.activate()
         }
     }
 
     humanMonitor?.markBotEventEnd(expectedCursor: finalCursor)
-    return ClickResponse(ok: true, aborted_human: false, occluded: false, x: x, y: y)
+    return ClickResponse(ok: true, aborted_human: false, occluded: false, mode: "hid", x: x, y: y)
 }
 
 func runPersistentServer() {
@@ -600,7 +687,7 @@ func runPersistentServer() {
                 windowId: req.window_id,
                 query: req.query,
                 outPath: outPath,
-                maxWidth: req.max_width ?? 1536,
+                maxWidth: req.max_width ?? 1360,
                 withOCR: withOcr,
                 fastOCR: req.fast_ocr ?? false,
                 format: req.format ?? "jpeg",
@@ -624,6 +711,9 @@ func runPersistentServer() {
                 doubleClick: req.double_click ?? false,
                 restoreCursor: req.restore_cursor ?? true,
                 abortHumanWithin: req.abort_human_within ?? 0.45,
+                holdMs: req.hold_ms ?? Int.random(in: 34...68),
+                moveSteps: req.move_steps ?? 3,
+                backgroundOnly: req.background_only ?? false,
                 humanMonitor: humanMonitor
             )
             printJSONLine(res)
@@ -662,7 +752,7 @@ case "capture":
     let wid = argValue("--window-id").flatMap { Int($0) }
     let query = argValue("--query")
     let out = argValue("--out") ?? "/tmp/easycard_frame.png"
-    let maxW = argValue("--max-width").flatMap { Int($0) } ?? 1536
+    let maxW = argValue("--max-width").flatMap { Int($0) } ?? 1360
     let fmt = out.lowercased().hasSuffix(".jpg") ? "jpeg" : "png"
     printJSONLine(captureWindowCombined(windowId: wid, query: query, outPath: out, maxWidth: maxW, withOCR: args.contains("--ocr"), format: fmt))
 case "ocr":
@@ -680,15 +770,17 @@ case "click":
     let pid = argValue("--pid").flatMap { Int($0) }
     let wid = argValue("--window-id").flatMap { Int($0) }
     let dbl = args.contains("--double")
+    let bg = args.contains("--background")
     let res = performClick(
         x: x,
         y: y,
         windowId: wid,
         pid: pid,
-        activate: pid != nil,
+        activate: !bg && (pid != nil),
         doubleClick: dbl,
         restoreCursor: !args.contains("--no-restore"),
         abortHumanWithin: 0.0,
+        backgroundOnly: bg,
         humanMonitor: nil
     )
     printJSONLine(res)

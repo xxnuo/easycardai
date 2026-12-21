@@ -1,12 +1,4 @@
-"""Zero-configuration live automation daemon with async background telemetry & hot-reload remote control.
-
-Upgrades in Phase 2:
-  1. Asynchronous background PNG writer thread — saving `latest_raw.png` and `latest_annotated.png`
-     adds **0.0 ms** stall to the real-time perception & decision loop!
-  2. Automatic source-code hot-reload (`os.execv`) whenever `easycard/**/*.py` or `macos_bridge` updates,
-     or when `"reload": true` is set in `runs/live/control.json` — zero manual terminal restarts needed.
-  3. Live human-takeover & perception-latency telemetry in `runs/live/status.json`.
-"""
+"""Zero-configuration live automation daemon with async background telemetry & hot-reload remote control."""
 
 from __future__ import annotations
 
@@ -38,7 +30,6 @@ def _atomic_write_json(path: Path, data: dict | list) -> None:
 
 
 def _compute_code_fingerprint() -> float:
-    """Return latest mtime across `easycard/` Python sources and compiled native binary."""
     pkg_dir = REPO_ROOT / "easycard"
     latest = 0.0
     for p in pkg_dir.rglob("*.py"):
@@ -132,13 +123,18 @@ class LiveBridgeDaemon:
 
     def _init_or_load_control(self) -> dict:
         default_ctrl = {
-            "mode": "auto",                  # "auto" | "assist" | "pause" | "stop"
+            "mode": "auto",                          # "auto" | "assist" | "pause" | "stop"
             "surface_id": None,
             "window_query": None,
             "yolo_conf": 0.54,
             "ui_threshold": 0.75,
             "use_ocr": True,
-            "human_yield_seconds": 4.0,
+            "human_yield_seconds": 5.0,              # Yield N seconds ONLY after player explicitly clicks the game window
+            "takeover_on_game_click_only": True,     # Normal Mac usage outside game never triggers takeover!
+            "background_click_mode": "auto",         # "auto" | "post_to_pid" | "cursor"
+            "humanize": True,
+            "pacing": "natural",                     # "fast" | "natural" | "cautious"
+            "multipoint_micro_ops": True,
             "continuous_games": True,
             "auto_cancel_tuoguan": True,
             "reload": False,
@@ -161,13 +157,16 @@ class LiveBridgeDaemon:
         code_changed = False
         if (now - self._last_code_check) >= 2.0:
             self._last_code_check = now
-            code_changed = _compute_code_fingerprint() > (self._boot_code_mtime + 0.5)
+            latest_m = _compute_code_fingerprint()
+            # Wait 0.8s settle window after last file write so multi-file saves complete cleanly before execv
+            if latest_m > (self._boot_code_mtime + 0.5) and (time.time() - latest_m) >= 0.8:
+                code_changed = True
 
         if force_reload or code_changed:
             if force_reload:
                 self._control["reload"] = False
                 _atomic_write_json(self.control_file, self._control)
-            print("\n[热更新] 检测到代码或配置更新，正在无缝热重启守护进程...")
+            print("\n[热更新] 检测到新版本引擎与拟人配置，正在无缝热重启守护进程...")
             self.recorder.finish_episode(outcome="incomplete")
             self._img_writer.stop()
             self.adapter.close()
@@ -193,9 +192,15 @@ class LiveBridgeDaemon:
             if mode in ("auto", "assist"):
                 runner.cfg.mode = mode
             runner.cfg.use_system_ocr = bool(self._control.get("use_ocr", True))
-            runner.cfg.human_yield_seconds = float(self._control.get("human_yield_seconds", 4.0))
+            runner.cfg.human_yield_seconds = float(self._control.get("human_yield_seconds", 5.0))
+            runner.cfg.takeover_on_game_click_only = bool(self._control.get("takeover_on_game_click_only", True))
+            runner.cfg.background_click_mode = str(self._control.get("background_click_mode", "auto"))
+            runner.cfg.humanize = bool(self._control.get("humanize", True))
+            runner.cfg.pacing = str(self._control.get("pacing", "natural"))
+            runner.cfg.multipoint_micro_ops = bool(self._control.get("multipoint_micro_ops", True))
             runner.cfg.continuous_games = bool(self._control.get("continuous_games", True))
             runner.cfg.auto_cancel_tuoguan = bool(self._control.get("auto_cancel_tuoguan", True))
+            runner.sync_humanizer_config()
 
         self._hot_reload_process_if_needed()
         return self._control
@@ -206,9 +211,9 @@ class LiveBridgeDaemon:
         return surfaces
 
     def run(self) -> int:
-        print("=" * 72)
-        print("  EasyCardAI v2 —《欢乐斗地主》极速反应式视觉对弈 & 无感人工接管守护进程")
-        print("=" * 72)
+        print("=" * 74)
+        print("  EasyCardAI v2.5 —《欢乐斗地主》拟人微操对弈 & 仅点游戏窗无感接管守护进程")
+        print("=" * 74)
 
         perms = self.adapter.ensure_permissions(prompt=True)
         print(
@@ -228,7 +233,6 @@ class LiveBridgeDaemon:
                     surface_id=ctrl.get("surface_id"),
                     query=ctrl.get("window_query"),
                 )
-                # If hardcoded surface_id from an old session no longer exists, auto-discover by title/keywords!
                 if target is None and ctrl.get("surface_id") is not None:
                     target = self.adapter.find_game_surface(surface_id=None, query=ctrl.get("window_query"))
                     if target is not None:
@@ -262,7 +266,12 @@ class LiveBridgeDaemon:
                     idle_poll_interval=0.20,
                     confirm_frames=2,
                     use_system_ocr=bool(ctrl.get("use_ocr", True)),
-                    human_yield_seconds=float(ctrl.get("human_yield_seconds", 4.0)),
+                    human_yield_seconds=float(ctrl.get("human_yield_seconds", 5.0)),
+                    takeover_on_game_click_only=bool(ctrl.get("takeover_on_game_click_only", True)),
+                    background_click_mode=str(ctrl.get("background_click_mode", "auto")),
+                    humanize=bool(ctrl.get("humanize", True)),
+                    pacing=str(ctrl.get("pacing", "natural")),
+                    multipoint_micro_ops=bool(ctrl.get("multipoint_micro_ops", True)),
                     continuous_games=bool(ctrl.get("continuous_games", True)),
                     auto_cancel_tuoguan=bool(ctrl.get("auto_cancel_tuoguan", True)),
                 )
@@ -340,14 +349,18 @@ class LiveBridgeDaemon:
             self.status_file,
             {
                 "state": "running",
+                "version": "2.5",
                 "mode": runner.cfg.mode,
+                "pacing": runner.cfg.pacing,
                 "actuation_state": telem.actuation_state,
+                "post_to_pid_supported": runner._post_to_pid_supported,
                 "phase": telem.phase,
                 "my_position": telem.my_position,
                 "ai_recommendation": telem.ai_recommendation,
                 "perceive_ms": round(telem.perceive_ms, 1),
                 "yolo_ms": round(telem.cards.inference_ms, 1),
                 "human_idle_seconds": round(telem.human.idle_seconds, 2),
+                "game_click_idle_seconds": round(telem.human.game_click_idle_seconds, 2),
                 "cursor_in_surface": telem.human.cursor_in_surface,
                 "surface_occluded": telem.human.surface_occluded,
                 "surface": asdict(telem.frame.surface),

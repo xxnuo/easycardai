@@ -254,7 +254,7 @@
 <body>
 <header>
   <div class="brand">
-    <span>🃏 UniCard-VM v0.2 (Zone · Money · Pattern · Turn)</span>
+    <span>🃏 UniCard-VM v0.3 (TypeScript Frontend -> Zone · Money · Pattern · Turn)</span>
     <span id="hwSummaryBadge" class="badge">硬件探测中...</span>
     <span id="conservationBadge" class="badge ok">守恒: --</span>
   </div>
@@ -267,7 +267,7 @@
     <input id="seedInput" type="number" value="42" style="width:76px" />
     <button class="primary" onclick="initEpisode(false)">重开对局</button>
     <button onclick="randomSeedInit()">随机Seed</button>
-    <button onclick="toggleJsonDrawer()">JSON规则</button>
+    <button onclick="toggleJsonDrawer()">TS规则编辑</button>
     <label>视角:</label>
     <select id="viewSelect" onchange="changeObserver()"></select>
   </div>
@@ -277,9 +277,9 @@
   <main>
     <div id="jsonDrawer" class="card-box">
       <div class="box-title">
-        <span>声明式 RuleSpec JSON 前端（编译经 Pass1 校验 -> Pass2 Canonical -> Pass3 Lowered IR）</span>
+        <span>强类型 TypeScript 规则在线编译器（内嵌 Oxc + Boa ~1ms 编译 -> Pass1..3 -> 原生 SIMD / GPU 执行）</span>
         <div style="display:flex;gap:6px;">
-          <button class="blue" onclick="initEpisode(true)">编译并运行 JSON</button>
+          <button class="blue" onclick="initEpisode(true)">编译并运行 TS 规则</button>
           <button onclick="toggleJsonDrawer()">收起</button>
         </div>
       </div>

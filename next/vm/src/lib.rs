@@ -13,6 +13,7 @@ pub mod scheduler;
 pub mod server;
 pub mod simd_ops;
 pub mod state;
+pub mod ts_frontend;
 
 #[cfg(test)]
 mod tests {
@@ -380,5 +381,111 @@ mod tests {
             assert!(!rep.records.is_empty());
             assert!(rep.optimal_steps_per_sec > 1000.0);
         }
+    }
+
+    #[test]
+    fn test_typescript_frontend_custom_game_and_constraint_guards() {
+        use crate::ts_frontend::compile_rule_source;
+
+        // 1. Author a brand-new game in TypeScript: 3-player 48-card PaoDeKuai (跑得快: 去3张2与1张A=48张 · 有大必出 · 5/10/K抓分 · 首持3先出)
+        let pdk_ts = r#"
+            import { defineRule, Deck, Money, Meld, Stage, Settle, type CardDef } from "./unicard";
+
+            interface VariantParams {
+              readonly seats: number;
+              readonly dealEach: number;
+            }
+            const PARAMS: VariantParams = { seats: 3, dealEach: 16 };
+
+            const baseDeck: CardDef[] = Deck.suitlessPoker({ copies: 4, jokers: false, points510K: true });
+            const pdkDeck: CardDef[] = baseDeck.map((c) => {
+              if (c.label === "2") return Deck.card({ label: "2", basePower: 15, count: 1 });
+              if (c.label === "A") return Deck.card({ label: "A", basePower: 14, seqCoords: [12, -1], count: 3 });
+              return c;
+            });
+
+            export default defineRule({
+              title: "跑得快 (48张 · TS动态扩展变体 · 有大必出 · 5/10/K抓分)",
+              seats: PARAMS.seats,
+              deck: pdkDeck,
+              team: "free_for_all",
+              money: Money.coins({ init: 2000, ante: 20, bankruptcyProtection: true }),
+              melds: [
+                Meld.single(15),
+                Meld.pair(14),
+                Meld.triplet(14),
+                Meld.fullHouse(14),
+                Meld.straight(5, 12),
+                Meld.consecutivePairs(2, 8),
+                Meld.bomb(4, 4, { maxPower: 13, tierBase: 1 }),
+              ],
+              deal: {
+                perSeat: PARAMS.dealEach,
+                firstSeat: { holderOf: 0 }, // 拿到 '3'(id=0) 的玩家首出
+              },
+              stages: [
+                Stage.climbing({
+                  allowPass: false, // 有大必出
+                  bombMultMinTier: 1,
+                  captureTrickPoints: true,
+                  settlement: Settle.pointDiff(10),
+                }),
+              ],
+            });
+        "#;
+
+        let compiled =
+            compile_rule_source(pdk_ts, "paodekuai_48.ts").expect("compile custom TS game");
+        assert_eq!(compiled.total_cards, 48);
+        let mut scratch = Vec::new();
+        for ep in 0..30u64 {
+            let s0 = new_episode(&compiled, 800 + ep);
+            assert!(
+                s0.zone_counts[zone_hand(s0.current_seat) as usize][0] > 0,
+                "Holder of '3' must lead first!"
+            );
+            let mut rng = FastRng::from_seed(900 + ep);
+            let (steps, fin) = rollout_to_end(&compiled, s0, &mut rng, &mut scratch);
+            assert!(steps > 0 && fin.is_terminal());
+            assert!(fin.verify_conservation(&compiled.expected_type_counts));
+        }
+
+        // 2. Constraint Guard A: Unknown misspelled property must be rejected!
+        let bad_key_ts = r#"
+            import { defineRule, Deck, Stage, Settle } from "./unicard";
+            export default defineRule({
+              title: "Bad",
+              seats: 3,
+              typoField: 123,
+              deck: Deck.suitlessPoker(),
+              team: "free_for_all",
+              deal: { perSeat: 17 },
+              stages: [Stage.climbing({ settlement: Settle.asymmetricZeroSum(10) })],
+            });
+        "#;
+        assert!(compile_rule_source(bad_key_ts, "bad_key.ts").is_err());
+
+        // 3. Constraint Guard B: Out-of-bounds cardId reference in Meld.exact must be rejected!
+        let bad_card_ref_ts = r#"
+            import { defineRule, Deck, Meld, Stage, Settle } from "./unicard";
+            export default defineRule({
+              title: "BadRef",
+              seats: 3,
+              deck: Deck.suitlessPoker(),
+              team: "free_for_all",
+              melds: [Meld.exact("InvalidRocket", 2, [[99, 1]])],
+              deal: { perSeat: 17 },
+              stages: [Stage.climbing({ settlement: Settle.asymmetricZeroSum(10) })],
+            });
+        "#;
+        assert!(compile_rule_source(bad_card_ref_ts, "bad_ref.ts").is_err());
+
+        // 4. Constraint Guard C: Forbidden external module import must be blocked by sandbox!
+        let bad_import_ts = r#"
+            import fs from "node:fs";
+            export default {};
+        "#;
+        let err = compile_rule_source(bad_import_ts, "bad_import.ts").unwrap_err();
+        assert!(err.contains("Sandbox Error"));
     }
 }

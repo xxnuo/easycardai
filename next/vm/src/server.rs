@@ -14,10 +14,11 @@ use crate::machine::{
     PlayerObservation,
 };
 use crate::pattern::parse_played_cards;
-use crate::presets::all_builtin_rule_specs;
+use crate::presets::{all_builtin_rule_specs, all_builtin_ts_sources};
 use crate::scheduler::{HardwareInventory, HeterogeneousVmScheduler};
 use crate::simd_ops::FastRng;
 use crate::state::{ActionKind, VmAction, VmState};
+use crate::ts_frontend::compile_rule_source;
 
 const DEBUGGER_HTML: &str = include_str!("../ui/debugger.html");
 
@@ -332,12 +333,20 @@ fn handle_http_connection(
         ),
 
         ("GET", "/api/presets") => {
+            let ts_map = all_builtin_ts_sources();
             let presets = builtins
                 .iter()
-                .map(|(k, spec)| PresetEntry {
-                    key: (*k).to_string(),
-                    title: spec.title.clone(),
-                    spec_json: serde_json::to_string_pretty(spec).unwrap_or_default(),
+                .map(|(k, spec)| {
+                    let ts_code = ts_map
+                        .iter()
+                        .find(|(tk, _)| tk == k)
+                        .map(|(_, src)| (*src).to_string())
+                        .unwrap_or_else(|| serde_json::to_string_pretty(spec).unwrap_or_default());
+                    PresetEntry {
+                        key: (*k).to_string(),
+                        title: spec.title.clone(),
+                        spec_json: ts_code,
+                    }
                 })
                 .collect();
             let resp = PresetsResponse {
@@ -351,17 +360,17 @@ fn handle_http_connection(
         ("POST", "/api/init") => {
             let req: InitReq =
                 serde_json::from_slice(body_bytes).map_err(|e| format!("Bad JSON: {}", e))?;
-            let spec: RuleSpec = if let Some(custom) = req.custom_spec_json {
-                serde_json::from_str(&custom).map_err(|e| format!("RuleSpec JSON error: {}", e))?
+            let compiled = if let Some(custom) = req.custom_spec_json {
+                compile_rule_source(&custom, "live_editor.ts")?
             } else {
                 let key = req.preset_key.as_deref().unwrap_or("doudizhu_54");
-                builtins
+                let spec = builtins
                     .iter()
                     .find(|(k, _)| *k == key)
                     .map(|(_, s)| s.clone())
-                    .unwrap_or_else(|| builtins[0].1.clone())
+                    .unwrap_or_else(|| builtins[0].1.clone());
+                CompiledRule::compile(spec)?
             };
-            let compiled = CompiledRule::compile(spec)?;
             let mut guard = session.lock().unwrap();
             *guard = DebuggerSession::new(compiled, req.seed, req.custom_balances.as_deref());
             let snap = guard.snapshot(req.observer_seat);

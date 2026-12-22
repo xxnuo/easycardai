@@ -1,26 +1,27 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use unicard_vm::compiler::CompiledRule;
-use unicard_vm::ir::RuleSpec;
 use unicard_vm::machine::{legal_actions, new_episode, observe_state, step};
 use unicard_vm::presets::all_builtin_rule_specs;
 use unicard_vm::scheduler::HeterogeneousVmScheduler;
 use unicard_vm::server::{format_action_human, run_debugger_server};
 use unicard_vm::simd_ops::FastRng;
+use unicard_vm::ts_frontend::compile_rule_source;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("bench");
 
     match cmd {
-        "export-rules" => {
-            let out_dir = args
+        "check-ts" => {
+            let target = args
                 .get(2)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("rules"));
-            if let Err(e) = export_and_verify_rules(&out_dir) {
-                eprintln!("export-rules error: {}", e);
+            if let Err(e) = check_ts_rules(&target) {
+                eprintln!("check-ts error:\n{}", e);
                 std::process::exit(1);
             }
         }
@@ -100,11 +101,11 @@ fn main() {
         }
 
         _ => {
-            println!("UniCard-VM: Zero-Prior Heterogeneous Card Game Virtual Machine");
+            println!("UniCard-VM v0.3: Zero-Prior Heterogeneous Card VM (Embedded TypeScript Frontend)");
             println!("Usage:");
-            println!("  unicard-vm export-rules [dir]              Export declarative JSON rule files & verify reload");
-            println!("  unicard-vm bench [--rule all|key|file.json] [--episodes 8192]");
-            println!("  unicard-vm inspect [--rule key|file.json] [--seed 42] [--steps 12]");
+            println!("  unicard-vm check-ts [rules_dir|file.ts]    Compile & verify TypeScript rules (Oxc + Boa + IR Passes)");
+            println!("  unicard-vm bench [--rule all|key|file.ts] [--episodes 16384]");
+            println!("  unicard-vm inspect [--rule key|file.ts] [--seed 42] [--steps 12]");
             println!("  unicard-vm serve [--host 127.0.0.1] [--port 8765]");
         }
     }
@@ -123,31 +124,51 @@ fn load_rules_by_arg(arg: &str) -> Result<Vec<(String, CompiledRule)>, String> {
         return Ok(vec![(k.to_string(), CompiledRule::compile(spec)?)]);
     }
     let text = fs::read_to_string(arg).map_err(|e| format!("Failed reading {}: {}", arg, e))?;
-    let spec: RuleSpec =
-        serde_json::from_str(&text).map_err(|e| format!("Invalid RuleSpec JSON: {}", e))?;
-    Ok(vec![(arg.to_string(), CompiledRule::compile(spec)?)])
+    let compiled = compile_rule_source(&text, arg)?;
+    Ok(vec![(arg.to_string(), compiled)])
 }
 
-fn export_and_verify_rules(out_dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-    for (key, spec) in all_builtin_rule_specs() {
-        let path = out_dir.join(format!("{}.json", key));
-        let json = serde_json::to_string_pretty(&spec).map_err(|e| e.to_string())?;
-        fs::write(&path, json).map_err(|e| e.to_string())?;
+fn check_ts_rules(target: &Path) -> Result<(), String> {
+    let mut files = Vec::new();
+    if target.is_file() {
+        files.push(target.to_path_buf());
+    } else {
+        for entry in fs::read_dir(target).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".ts") && !name.ends_with(".d.ts") {
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+    }
 
-        // Reload purely from JSON file and compile to guarantee zero-code rule portability!
-        let reloaded_txt = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let reloaded_spec: RuleSpec =
-            serde_json::from_str(&reloaded_txt).map_err(|e| e.to_string())?;
-        let compiled = CompiledRule::compile(reloaded_spec)?;
+    if files.is_empty() {
+        return Err(format!("No .ts rule files found in {}", target.display()));
+    }
+
+    for path in files {
+        let t0 = Instant::now();
+        let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("rule.ts");
+        let compiled = compile_rule_source(&src, fname)?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let rep = compiled.report();
         println!(
-            "[OK] Exported & verified {} -> {} ({} seats, {} types, {} cards, {} IR tokens)",
-            key,
+            "[TS -> IR OK in {:.2}ms] {} -> {} ({} seats, {} types, {} cards, {} IR tokens | Money: {})",
+            ms,
             path.display(),
-            compiled.spec.num_seats,
-            compiled.num_types,
-            compiled.total_cards,
-            compiled.canonical_ir_tokens.len()
+            rep.title,
+            rep.num_seats,
+            rep.num_types,
+            rep.total_cards,
+            rep.canonical_token_len,
+            rep.money_mode_summary
         );
     }
     Ok(())
@@ -224,11 +245,12 @@ fn run_cli_inspect(rule_arg: &str, seed: u64, max_steps: usize) -> Result<(), St
         let obs = observe_state(rule, &st, Some(st.current_seat));
         legal_actions(rule, &st, &mut acts);
         println!(
-            "[Step {}] Seat {} (Mode {:?}, Hand={}, Legal={}, Conservation={})",
+            "[Step {}] Seat {} (Mode {:?}, Hand={}, Money={}, Legal={}, Conservation={})",
             step_i,
             st.current_seat,
             st.pending_mode,
             obs.seats[st.current_seat as usize].hand_count,
+            obs.money_balance[st.current_seat as usize],
             acts.len(),
             obs.conservation_ok
         );

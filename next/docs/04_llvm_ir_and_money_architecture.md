@@ -40,12 +40,12 @@
 ### 2.4 `Turn`（行动调度器）
 - 仅包含三种正交调度模式：**单人顺序（`Sequential`）**、**多人同步盲选屏障（`SimultaneousBarrier`）**、**越序优先级抢占窗口（`PriorityClaimWindow`）**。
 
-## 3. 参考 LLVM 的三段式编译与异构执行架构
+## 3. 参考 LLVM 的三段式编译与异构执行架构（内嵌强类型 TypeScript 前端）
 
 ```text
-[ 高层声明式 RuleSpec (JSON) ]
+[ 强类型 TypeScript 规则源码 (rules/*.ts + unicard.d.ts 严格类型约束) ]
               │
-              ▼  Frontend Parser
+              ▼  Embedded Pure-Rust Frontend (Oxc TS AST 校验/剥离 + Boa 沙箱求值, ~1 ms, 零 Node 依赖)
 [ 强类型中间表示 UniCardIR (操作 Zone / Money / Pattern / Turn) ]
               │
               ├─► Pass 1: Conservation & Termination Verification (牌数/筹码/有界停机静态校验)
@@ -62,4 +62,5 @@ ARM64 NEON (Apple M4 / 骁龙)        Metal  (Apple Silicon M1..M4)
 [ Auto-Fastest / Simultaneous Hybrid Scheduler ]
 ```
 
+- **强类型 + 强约束 + 零运行时损耗**：规则以标准 TypeScript 编写（提供 `rules/unicard.d.ts` 与 `tsconfig.json` 支持编辑器/IDE 完整类型提示与约束检查，并在内嵌前端中对未知字段、越界牌种 ID 引用、非法外部模块导入做双重拦截）。TypeScript 仅在加载规则时运行约 `1 ms` 生成原生 IR，对局推演、树搜索与 GPU 计算 100% 运行原生机器码/着色器。
 - **规则只写一次，CPU 与 GPU 100% 同构结算**：`Pass 3` 生成的扁平 `GpuProgramPackage` 将完整阶段参数、动态百搭、春天/炸弹倍率触发器及 `Money` 破产/以小博大截断参数完整下发到 WGSL 内核，彻底消除 CPU 与 GPU 推演的规则与收益偏差。

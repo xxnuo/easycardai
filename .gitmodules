@@ -4,54 +4,12 @@
 [submodule "FableDan"]
 	path = thirdparty/FableDan
 	url = https://github.com/lrx0716/FableDan.git
-[submodule "references/AlphaDou"]
-	path = thirdparty/AlphaDou
-	url = https://github.com/RuBP17/AlphaDou.git
-[submodule "references/DouZero"]
-	path = thirdparty/DouZero
-	url = https://github.com/kwai/DouZero.git
-[submodule "references/PerfectDou"]
-	path = thirdparty/PerfectDou
-	url = https://github.com/Netease-Games-AI-Lab-Guangzhou/PerfectDou.git
-[submodule "thirdparty/Doudizhu-MCTS"]
-	path = thirdparty/Doudizhu-MCTS
-	url = https://github.com/TianyiQ/Doudizhu-MCTS
-[submodule "thirdparty/doudizhu"]
-	path = thirdparty/doudizhu
-	url = https://github.com/justa-cai/doudizhu
-[submodule "thirdparty/doudizhu-C"]
-	path = thirdparty/doudizhu-C
-	url = https://github.com/qq456cvb/doudizhu-C
-[submodule "thirdparty/rlcard-guandan"]
-	path = thirdparty/rlcard-guandan
-	url = https://github.com/Choysang/rlcard-guandan
-[submodule "thirdparty/Danzero_plus"]
-	path = thirdparty/Danzero_plus
-	url = https://github.com/submit-paper/Danzero_plus
-[submodule "thirdparty/PerfectPaoCPP"]
-	path = thirdparty/PerfectPaoCPP
-	url = https://github.com/esrrhs/PerfectPaoCPP
 [submodule "thirdparty/Mortal"]
 	path = thirdparty/Mortal
 	url = https://github.com/Equim-chan/Mortal
 [submodule "thirdparty/REBEL"]
 	path = thirdparty/REBEL
 	url = https://github.com/facebookresearch/REBEL
-[submodule "thirdparty/hanabi_sad"]
-	path = thirdparty/hanabi_sad
-	url = https://github.com/facebookresearch/hanabi_sad
-[submodule "thirdparty/dds"]
-	path = thirdparty/dds
-	url = https://github.com/dds-bridge/dds
-[submodule "thirdparty/shengji_plus"]
-	path = thirdparty/shengji_plus
-	url = https://github.com/themoon2000/shengji_plus
-[submodule "thirdparty/envpool"]
-	path = thirdparty/envpool
-	url = https://github.com/sail-sg/envpool
-[submodule "thirdparty/pufferlib"]
-	path = thirdparty/pufferlib
-	url = https://github.com/pufferai/pufferlib
 [submodule "thirdparty/han-card-tracker"]
 	path = thirdparty/han-card-tracker
 	url = https://github.com/hey-three/han-card-tracker

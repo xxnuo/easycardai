@@ -1,6 +1,6 @@
-//! `unicard-vm` v0.4: Pure Zero-Game-Prior Fixed-Deck Card Virtual Machine
-//! built strictly on 5 First-Class Citizens (`Card`, `Zone`, `Money`, `Pattern`, `Block`)
-//! with an external, 100% transparent TypeScript standard library (`stdlib/*.ts`) and zero built-in games.
+//! `unicard-vm` v0.5: Pure Zero-Game-Prior Fixed-Deck Card Virtual Machine
+//! built strictly on 5 First-Class Citizens (`Card`, `Zone`, `Money`, `Pattern`, `Block`),
+//! an external TypeScript standard library (`stdlib/*.ts`), and a `|V| = 1024` Pure-Integer Model Tokenizer.
 
 pub mod compiler;
 pub mod gpu_wgpu;
@@ -13,6 +13,7 @@ pub mod server;
 pub mod simd_ops;
 pub mod snapshot;
 pub mod state;
+pub mod tokenizer;
 pub mod ts_frontend;
 
 #[cfg(test)]
@@ -495,5 +496,245 @@ mod tests {
 
         let evil_escape_ts = r#"import x from "../../../../etc/passwd"; export default x;"#;
         assert!(compile_rule_source(evil_escape_ts, "evil_escape.ts").is_err());
+    }
+
+    #[test]
+    fn test_pure_integer_vocab_1024_and_zero_string_leakage() {
+        use crate::tokenizer::{
+            disassemble_token, encode_episode_observation, SymmetryPermuter, TokenHistoryStep,
+            DEFAULT_MAX_SEQ_LEN, VOCAB_SIZE,
+        };
+
+        for name in [
+            "doudizhu_54",
+            "guandan_108",
+            "mahjong_136",
+            "mahjong_sichuan_108",
+            "doudizhu_2p_46",
+        ] {
+            let rule = CompiledRule::compile(load_external_game_spec(name)).unwrap();
+            assert!(rule.canonical_ir_tokens.iter().all(|&t| t < VOCAB_SIZE));
+            let mut st = new_episode(&rule, 2026);
+            let perm = SymmetryPermuter::from_seed(&rule, 2026, true);
+            let mut hist = Vec::new();
+            let mut acts = Vec::new();
+            let mut rng = FastRng::from_seed(98765);
+
+            for _ in 0..40 {
+                if st.is_terminal() {
+                    break;
+                }
+                legal_actions(&rule, &st, &mut acts);
+                let enc = encode_episode_observation(
+                    &rule,
+                    &st,
+                    &hist,
+                    &acts,
+                    Some(st.current_seat),
+                    &perm,
+                    Some(DEFAULT_MAX_SEQ_LEN),
+                );
+                assert!(enc.sequence_tokens.iter().all(|&t| t < VOCAB_SIZE));
+                for atoks in &enc.legal_action_tokens {
+                    assert!(atoks.iter().all(|&t| t < VOCAB_SIZE));
+                }
+                for m in &enc.debug_mnemonics_preview {
+                    assert!(!m.contains('万') && !m.contains('筒') && !m.contains("JQK"));
+                }
+                let chosen = acts[rng.next_bounded(acts.len())];
+                hist.push(TokenHistoryStep::record_before_step(&rule, &st, chosen));
+                let _ = step(&rule, &mut st, chosen);
+            }
+        }
+        for tok in 0..VOCAB_SIZE {
+            assert!(!disassemble_token(tok).is_empty());
+        }
+
+        // Mutating all human strings (`title`, `CardDef.label`, `Pattern.name`, `Block.id`) produces bit-identical u16[]!
+        let spec_a = load_external_game_spec("guandan_108");
+        let mut spec_b = spec_a.clone();
+        spec_b.title = "POISON_TITLE_123456JQK_MAHJONG".into();
+        for (i, c) in spec_b.cards.iter_mut().enumerate() {
+            c.label = format!("POISON_LBL_{}_万筒条JQK", i);
+        }
+        for (i, p) in spec_b.subset_patterns.iter_mut().enumerate() {
+            p.name = format!("PAT_{}", i);
+        }
+        let mut id_map = std::collections::HashMap::new();
+        for (i, b) in spec_b.blocks.iter().enumerate() {
+            id_map.insert(b.id.clone(), format!("b_{}", i));
+        }
+        for b in &mut spec_b.blocks {
+            b.id = id_map[&b.id].clone();
+            match &mut b.kind {
+                BlockKind::GuardJump { then_block, else_block, .. } => {
+                    if let Some(nt) = id_map.get(then_block) { *then_block = nt.clone(); }
+                    if let Some(ne) = id_map.get(else_block) { *else_block = ne.clone(); }
+                }
+                BlockKind::SequentialTransferCard { next_block, .. }
+                | BlockKind::SimultaneousRotateCards { next_block, .. }
+                | BlockKind::SequentialAuction { next_block, .. }
+                | BlockKind::SimultaneousOptions { next_block, .. } => {
+                    if let Some(nx) = id_map.get(next_block) { *next_block = nx.clone(); }
+                }
+                _ => {}
+            }
+        }
+        let rule_a = CompiledRule::compile(spec_a).unwrap();
+        let rule_b = CompiledRule::compile(spec_b).unwrap();
+        let (st_a, st_b) = (new_episode(&rule_a, 777), new_episode(&rule_b, 777));
+        let (perm_a, perm_b) = (
+            SymmetryPermuter::from_seed(&rule_a, 555, true),
+            SymmetryPermuter::from_seed(&rule_b, 555, true),
+        );
+        let (mut acts_a, mut acts_b) = (Vec::new(), Vec::new());
+        legal_actions(&rule_a, &st_a, &mut acts_a);
+        legal_actions(&rule_b, &st_b, &mut acts_b);
+        let enc_a = encode_episode_observation(&rule_a, &st_a, &[], &acts_a, Some(0), &perm_a, Some(2048));
+        let enc_b = encode_episode_observation(&rule_b, &st_b, &[], &acts_b, Some(0), &perm_b, Some(2048));
+        assert_eq!(enc_a.sequence_tokens, enc_b.sequence_tokens);
+        assert_eq!(enc_a.legal_action_tokens, enc_b.legal_action_tokens);
+    }
+
+    #[test]
+    fn test_symmetry_permuter_bijection_and_fosg_hidden_transfer() {
+        use crate::tokenizer::{
+            encode_episode_observation, SymmetryPermuter, TokenHistoryStep, TOK_CARD_MAX,
+            TOK_HIDDEN_CARD,
+        };
+
+        let rule = CompiledRule::compile(load_external_game_spec("mahjong_sichuan_108")).unwrap();
+        let perm1 = SymmetryPermuter::from_seed(&rule, 111, true);
+        let perm2 = SymmetryPermuter::from_seed(&rule, 222, true);
+        assert_ne!(perm1.card_to_tok, perm2.card_to_tok);
+
+        let mut seen = [false; MAX_TYPES];
+        for tid in 0..MAX_TYPES {
+            let tok = perm1.card_to_tok[tid];
+            assert!(tok <= TOK_CARD_MAX && !seen[tok as usize]);
+            seen[tok as usize] = true;
+            if tid < rule.num_types {
+                assert_eq!(perm1.tok_to_card[tok as usize], tid as i16);
+            }
+        }
+
+        let mut st = new_episode(&rule, 999);
+        let mut acts = Vec::new();
+        legal_actions(&rule, &st, &mut acts);
+        let ev0 = TokenHistoryStep::record_before_step(&rule, &st, acts[0]);
+        let _ = step(&rule, &mut st, acts[0]);
+        legal_actions(&rule, &st, &mut acts);
+
+        let enc_s0 = encode_episode_observation(&rule, &st, &[ev0], &acts, Some(0), &perm1, Some(2048));
+        let enc_s2 = encode_episode_observation(&rule, &st, &[ev0], &acts, Some(2), &perm1, Some(2048));
+        let hist_s0 = &enc_s0.sequence_tokens[enc_s0.static_prefix_len..(enc_s0.static_prefix_len + enc_s0.history_section_len)];
+        let hist_s2 = &enc_s2.sequence_tokens[enc_s2.static_prefix_len..(enc_s2.static_prefix_len + enc_s2.history_section_len)];
+        assert!(!hist_s0.contains(&TOK_HIDDEN_CARD));
+        assert!(hist_s2.contains(&TOK_HIDDEN_CARD));
+    }
+
+    #[test]
+    fn test_head_and_tail_sliding_window_max_seq_len() {
+        use crate::tokenizer::{
+            encode_decision_frame, encode_episode_observation, encode_static_prefix,
+            SymmetryPermuter, TokenHistoryStep, TOK_HISTORY_TRUNCATED, TOK_SEC_HISTORY, VOCAB_SIZE,
+        };
+
+        let rule = CompiledRule::compile(load_external_game_spec("doudizhu_54")).unwrap();
+        let st = new_episode(&rule, 31415);
+        let perm = SymmetryPermuter::from_seed(&rule, 31415, true);
+        let mut acts = Vec::new();
+        legal_actions(&rule, &st, &mut acts);
+
+        let mut long_hist = Vec::with_capacity(360);
+        for i in 0..360u16 {
+            let mut a = VmAction::empty(ActionOp::EmitSubset, (i % 3) as u8);
+            a.macro_bucket = 1;
+            a.declared_key = (i % 15) as i16;
+            a.push_card((i as usize % rule.num_types) as u8, 1);
+            long_hist.push(TokenHistoryStep {
+                step_num: i + 1,
+                block_pc: st.block_pc,
+                redeal_gen: st.redeal_count,
+                action: a,
+                cards_known_mask: st.public_mask_all(),
+                option_known_mask: st.public_mask_all(),
+            });
+        }
+
+        let expected_prefix = encode_static_prefix(&rule, &perm);
+        let expected_decision = encode_decision_frame(&rule, &st, Some(0), &perm);
+
+        let enc_unbounded =
+            encode_episode_observation(&rule, &st, &long_hist, &acts, Some(0), &perm, None);
+        assert!(enc_unbounded.total_seq_len > 2500 && enc_unbounded.truncated_history_steps == 0);
+
+        let enc_2048 =
+            encode_episode_observation(&rule, &st, &long_hist, &acts, Some(0), &perm, Some(2048));
+        assert!(enc_2048.total_seq_len <= 2048 && enc_2048.truncated_history_steps > 0);
+        assert!(enc_2048.sequence_tokens.iter().all(|&t| t < VOCAB_SIZE));
+        assert_eq!(&enc_2048.sequence_tokens[..enc_2048.static_prefix_len], &expected_prefix[..]);
+        assert_eq!(
+            &enc_2048.sequence_tokens[(enc_2048.total_seq_len - enc_2048.decision_frame_len)..],
+            &expected_decision[..]
+        );
+        assert_eq!(enc_2048.sequence_tokens[enc_2048.static_prefix_len], TOK_SEC_HISTORY);
+        assert_eq!(enc_2048.sequence_tokens[enc_2048.static_prefix_len + 1], TOK_HISTORY_TRUNCATED);
+    }
+
+    #[test]
+    fn test_max_types_128_and_max_cards_384_six_deck_conservation() {
+        use crate::tokenizer::{encode_episode_observation, SymmetryPermuter, VOCAB_SIZE};
+
+        let ts_128t_324c = r#"
+            import { defineProgram, Card, Wild, Zone, Money, Pattern, Block, type CardDef } from "../stdlib/core";
+            const cards: CardDef[] = [];
+            for (let t = 0; t < 128; t++) {
+              cards.push(Card.def({
+                label: `T${t}`, group: t % 4, rank: (t >> 2) + 1,
+                coords: [t >> 2, -1], score: t === 127 ? 25 : 0, count: t < 68 ? 3 : 2,
+              }));
+            }
+            export default defineProgram({
+              title: "128-Type 324-Card Six-Deck Stress Program",
+              seats: 6, maxStepsGuard: 900, cards: Card.reindex(cards),
+              partitionMode: "AlternatingPairs",
+              money: Money.ledger({ initial: 5000, ante: 50, allowNegative: false }),
+              wildSelector: Wild.fixedIds([127]),
+              subsetPatterns: [
+                Pattern.adjacencyChain({ name: "1", bucket: 1, lenMin: 1, lenMax: 1, tupleSize: 1, stepDelta: 0 }),
+                Pattern.adjacencyChain({ name: "2", bucket: 2, lenMin: 1, lenMax: 1, tupleSize: 2, stepDelta: 0 }),
+                Pattern.uniformScale({ name: "3+", bucket: 14, minLen: 3, maxLen: 6, tierBase: 1 }),
+              ],
+              setup: Zone.setup({ perSeat: 54 }),
+              blocks: [Block.subsetCompareLoop("play", {
+                allowPass: true, termination: "PartitionGroupAllFinished",
+                transfer: { PartitionFinishOrder: { both_top_stake: 60, first_third_stake: 30, first_last_stake: 0 } },
+              })],
+            });
+        "#;
+
+        let compiled = compile_rule_source(ts_128t_324c, "stress_128t_324c.ts").unwrap();
+        assert_eq!(compiled.num_types, 128);
+        assert_eq!(compiled.total_cards, 324);
+        assert_eq!(compiled.all_types_mask, u128::MAX);
+
+        let st0 = new_episode(&compiled, 8888);
+        assert_eq!(st0.wild_mask, 1u128 << 127);
+        assert!(st0.verify_conservation(&compiled.expected_type_counts));
+
+        let perm = SymmetryPermuter::from_seed(&compiled, 8888, true);
+        let mut acts = Vec::new();
+        legal_actions(&compiled, &st0, &mut acts);
+        let enc = encode_episode_observation(&compiled, &st0, &[], &acts, Some(0), &perm, Some(2048));
+        assert!(enc.sequence_tokens.iter().all(|&t| t < VOCAB_SIZE));
+
+        let mut rng = FastRng::from_seed(424242);
+        let mut scratch = Vec::new();
+        let (steps, fin) = rollout_to_end(&compiled, st0, &mut rng, &mut scratch);
+        assert!(steps > 0 && fin.is_terminal());
+        assert!(fin.verify_conservation(&compiled.expected_type_counts));
+        let net_sum: i64 = fin.money.net_delta[..6].iter().sum();
+        assert_eq!(net_sum + fin.money.rake_collected, 0);
     }
 }

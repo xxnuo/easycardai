@@ -372,7 +372,7 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
         seats.push(SeatObservation {
             seat: s, team: st.partition_group[s as usize], hand_count: st.zone_totals[hz as usize],
             hand_cards: project_zone(hz), open_meld_cards: project_zone(mz),
-            feasible_union_mask_hex: format!("0x{:024x}", feas_union), deduced_eliminated_labels,
+            feasible_union_mask_hex: format!("0x{:032x}", feas_union), deduced_eliminated_labels,
         });
     }
 

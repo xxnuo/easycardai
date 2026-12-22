@@ -94,9 +94,9 @@ export const Card = {
     const score = input.score ?? 0;
     const backGroup = input.backGroup ?? 0;
     const coords = input.coords ?? [-1, -1];
-    assertInt("Card.def", "group", group, -1, 15);
+    assertInt("Card.def", "group", group, -1, 31);
     assertInt("Card.def", "rank", input.rank, -32, 256);
-    assertInt("Card.def", "count", count, 1, 32);
+    assertInt("Card.def", "count", count, 1, 64);
     assertInt("Card.def", "score", score, -1000, 1000);
     assertInt("Card.def", "backGroup", backGroup, 0, 15);
     if (!Array.isArray(coords) || coords.length !== 2) {
@@ -117,8 +117,8 @@ export const Card = {
   },
 
   reindex(cards: readonly CardDef[]): CardDef[] {
-    if (!Array.isArray(cards) || cards.length === 0 || cards.length > 96) {
-      throw new TypeError(`Card.reindex: card types count must be in [1, 96], got ${cards?.length}`);
+    if (!Array.isArray(cards) || cards.length === 0 || cards.length > 128) {
+      throw new TypeError(`Card.reindex: card types count must be in [1, 128], got ${cards?.length}`);
     }
     return cards.map((c, idx) => ({ ...c, id: idx }));
   },
@@ -129,11 +129,11 @@ export const Wild = {
     return "None";
   },
   fixedIds(ids: readonly number[]): WildSelector {
-    ids.forEach((id) => assertInt("Wild.fixedIds", "id", id, 0, 95));
+    ids.forEach((id) => assertInt("Wild.fixedIds", "id", id, 0, 127));
     return { FixedIds: [...ids] };
   },
   matchGroupAndRankReg(group: number, reg: number): WildSelector {
-    assertInt("Wild.matchGroupAndRankReg", "group", group, 0, 15);
+    assertInt("Wild.matchGroupAndRankReg", "group", group, 0, 31);
     assertInt("Wild.matchGroupAndRankReg", "reg", reg, 0, 15);
     return { MatchGroupAndRankReg: { group, reg } };
   },
@@ -219,14 +219,14 @@ export const Zone = {
       "initialActor",
       "priorOrder",
     ]);
-    assertInt("Zone.setup", "perSeat", opts.perSeat, 1, 128);
+    assertInt("Zone.setup", "perSeat", opts.perSeat, 1, 384);
     const aux0 = opts.aux0Cards ?? 0;
     const aux1 = opts.aux1Cards ?? 0;
     const tail = opts.sourceTailReserve ?? 0;
     const kappa = opts.shuffleClusterKappa ?? 0;
-    assertInt("Zone.setup", "aux0Cards", aux0, 0, 128);
-    assertInt("Zone.setup", "aux1Cards", aux1, 0, 128);
-    assertInt("Zone.setup", "sourceTailReserve", tail, 0, 128);
+    assertInt("Zone.setup", "aux0Cards", aux0, 0, 384);
+    assertInt("Zone.setup", "aux1Cards", aux1, 0, 384);
+    assertInt("Zone.setup", "sourceTailReserve", tail, 0, 384);
     assertInt("Zone.setup", "shuffleClusterKappa", kappa, 0, 255);
     const regs = opts.initRegs ?? [];
     for (const [r, v] of regs) {
@@ -594,13 +594,13 @@ export const Guard = {
     return { SamePartitionGroup: { a, b } };
   },
   partitionCardCountAtLeast(seat: SeatRef, cardId: number, minCount: number): GuardCond {
-    assertInt("Guard.partitionCardCountAtLeast", "cardId", cardId, 0, 95);
-    assertInt("Guard.partitionCardCountAtLeast", "minCount", minCount, 1, 32);
+    assertInt("Guard.partitionCardCountAtLeast", "cardId", cardId, 0, 127);
+    assertInt("Guard.partitionCardCountAtLeast", "minCount", minCount, 1, 64);
     return { PartitionCardCountAtLeast: { seat, card_id: cardId, min_count: minCount } };
   },
   seatCardCountAtLeast(seat: SeatRef, cardId: number, minCount: number): GuardCond {
-    assertInt("Guard.seatCardCountAtLeast", "cardId", cardId, 0, 95);
-    assertInt("Guard.seatCardCountAtLeast", "minCount", minCount, 1, 32);
+    assertInt("Guard.seatCardCountAtLeast", "cardId", cardId, 0, 127);
+    assertInt("Guard.seatCardCountAtLeast", "minCount", minCount, 1, 64);
     return { SeatCardCountAtLeast: { seat, card_id: cardId, min_count: minCount } };
   },
   regAtLeast(reg: number, minVal: number): GuardCond {

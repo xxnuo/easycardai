@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::compiler::CompiledRule;
 use crate::ir::{
     BlockKind, LoopTerminationSpec, LoopTransferSpec, PartitionMode, ScaleTriggerSpec,
-    SubsetPatternKind,
+    SubsetPatternKind, MAX_CARDS, MAX_TYPES,
 };
 
 #[repr(C)]
@@ -247,13 +247,13 @@ impl GpuComputeEngine {
         });
         let meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("card_meta"),
-            size: (96 * std::mem::size_of::<GpuCardMeta>()) as u64,
+            size: (MAX_TYPES * std::mem::size_of::<GpuCardMeta>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let deck_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("deck_template"),
-            size: (256 * std::mem::size_of::<u32>()) as u64,
+            size: (MAX_CARDS * std::mem::size_of::<u32>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -394,7 +394,7 @@ fn build_gpu_rule_buffers(
     rule: &CompiledRule,
     batch_episodes: u32,
     base_seed: u64,
-) -> (GpuRuleHeader, [GpuCardMeta; 96], [u32; 256]) {
+) -> (GpuRuleHeader, [GpuCardMeta; MAX_TYPES], [u32; MAX_CARDS]) {
     let mut init_regs = [0i32; 16];
     for &(r, v) in &rule.spec.setup.init_regs {
         if (r as usize) < 16 {
@@ -403,8 +403,8 @@ fn build_gpu_rule_buffers(
     }
     let wild_mask = rule.compute_base_wild_mask(&init_regs);
 
-    let mut meta_arr = [GpuCardMeta::default(); 96];
-    let mut deck_arr = [0u32; 256];
+    let mut meta_arr = [GpuCardMeta::default(); MAX_TYPES];
+    let mut deck_arr = [0u32; MAX_CARDS];
     let mut cursor = 0usize;
 
     for c in &rule.spec.cards {
@@ -420,7 +420,7 @@ fn build_gpu_rule_buffers(
             pad1: 0,
         };
         for _ in 0..c.count {
-            if cursor < 256 {
+            if cursor < MAX_CARDS {
                 deck_arr[cursor] = tid as u32;
                 cursor += 1;
             }

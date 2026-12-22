@@ -78,16 +78,16 @@ impl FastRng {
     }
 }
 
-/// Computes a 96-bit `u128` bitmask where bit `t` is 1 iff `counts[t] >= min_count`.
+/// Computes a 128-bit `u128` bitmask where bit `t` is 1 iff `counts[t] >= min_count`.
 /// Dispatches dynamically to `AVX-512BW`, `AVX2`, or `ARM64 NEON`.
 #[inline]
-pub fn mask_counts_ge(counts: &[u8; 96], min_count: u8) -> u128 {
+pub fn mask_counts_ge(counts: &[u8; 128], min_count: u8) -> u128 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vl")
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
         {
-            // SAFETY: Guarded by runtime feature check for avx512bw + avx512vl.
+            // SAFETY: Guarded by runtime feature check for avx512f + avx512bw.
             return unsafe { mask_counts_ge_avx512(counts, min_count) };
         }
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -105,7 +105,7 @@ pub fn mask_counts_ge(counts: &[u8; 96], min_count: u8) -> u128 {
 }
 
 #[inline(always)]
-pub fn mask_counts_ge_scalar(counts: &[u8; 96], min_count: u8) -> u128 {
+pub fn mask_counts_ge_scalar(counts: &[u8; 128], min_count: u8) -> u128 {
     let mut mask: u128 = 0;
     for (i, &c) in counts.iter().enumerate() {
         if c >= min_count {
@@ -117,12 +117,10 @@ pub fn mask_counts_ge_scalar(counts: &[u8; 96], min_count: u8) -> u128 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn mask_counts_ge_avx2(counts: &[u8; 96], min_count: u8) -> u128 {
+unsafe fn mask_counts_ge_avx2(counts: &[u8; 128], min_count: u8) -> u128 {
     use core::arch::x86_64::*;
-    // Signed comparison trick: (c ^ 0x80) >= (min_count ^ 0x80) <=> !( (min_count - 1) > c )
-    // Even simpler for counts in 0..=16: saturating subtract `min_count - 1` > 0!
     if min_count == 0 {
-        return (1u128 << 96) - 1;
+        return u128::MAX;
     }
     let thresh = _mm256_set1_epi8((min_count - 1) as i8);
     let zero = _mm256_setzero_si256();
@@ -131,41 +129,44 @@ unsafe fn mask_counts_ge_avx2(counts: &[u8; 96], min_count: u8) -> u128 {
     let v0 = _mm256_loadu_si256(ptr as *const __m256i);
     let v1 = _mm256_loadu_si256(ptr.add(32) as *const __m256i);
     let v2 = _mm256_loadu_si256(ptr.add(64) as *const __m256i);
+    let v3 = _mm256_loadu_si256(ptr.add(96) as *const __m256i);
 
     let d0 = _mm256_subs_epu8(v0, thresh);
     let d1 = _mm256_subs_epu8(v1, thresh);
     let d2 = _mm256_subs_epu8(v2, thresh);
+    let d3 = _mm256_subs_epu8(v3, thresh);
 
     let eq0 = _mm256_cmpeq_epi8(d0, zero);
     let eq1 = _mm256_cmpeq_epi8(d1, zero);
     let eq2 = _mm256_cmpeq_epi8(d2, zero);
+    let eq3 = _mm256_cmpeq_epi8(d3, zero);
 
     let m0 = (!(_mm256_movemask_epi8(eq0) as u32)) as u128;
     let m1 = (!(_mm256_movemask_epi8(eq1) as u32)) as u128;
     let m2 = (!(_mm256_movemask_epi8(eq2) as u32)) as u128;
+    let m3 = (!(_mm256_movemask_epi8(eq3) as u32)) as u128;
 
-    m0 | (m1 << 32) | (m2 << 64)
+    m0 | (m1 << 32) | (m2 << 64) | (m3 << 96)
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512bw,avx512vl")]
-unsafe fn mask_counts_ge_avx512(counts: &[u8; 96], min_count: u8) -> u128 {
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn mask_counts_ge_avx512(counts: &[u8; 128], min_count: u8) -> u128 {
     use core::arch::x86_64::*;
     let thresh = _mm512_set1_epi8(min_count as i8);
     let ptr = counts.as_ptr();
     let v_lo = _mm512_loadu_si512(ptr as *const _);
     let m_lo = _mm512_cmpge_epu8_mask(v_lo, thresh) as u128;
 
-    let thresh256 = _mm256_set1_epi8(min_count as i8);
-    let v_hi = _mm256_loadu_si256(ptr.add(64) as *const __m256i);
-    let m_hi = (_mm256_cmpge_epu8_mask(v_hi, thresh256) as u32) as u128;
+    let v_hi = _mm512_loadu_si512(ptr.add(64) as *const _);
+    let m_hi = _mm512_cmpge_epu8_mask(v_hi, thresh) as u128;
 
     m_lo | (m_hi << 64)
 }
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn mask_counts_ge_neon(counts: &[u8; 96], min_count: u8) -> u128 {
+unsafe fn mask_counts_ge_neon(counts: &[u8; 128], min_count: u8) -> u128 {
     use core::arch::aarch64::*;
     let thresh = vdupq_n_u8(min_count);
     let bit_weights: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
@@ -173,7 +174,7 @@ unsafe fn mask_counts_ge_neon(counts: &[u8; 96], min_count: u8) -> u128 {
     let ptr = counts.as_ptr();
     let mut out: u128 = 0;
 
-    for chunk in 0..6 {
+    for chunk in 0..8 {
         let v = vld1q_u8(ptr.add(chunk * 16));
         let cmp = vcgeq_u8(v, thresh);
         let masked = vandq_u8(cmp, weights);
@@ -185,8 +186,8 @@ unsafe fn mask_counts_ge_neon(counts: &[u8; 96], min_count: u8) -> u128 {
     out
 }
 
-/// Vectorized sum of 96 u8 counts using SIMD horizontal accumulation.
+/// Vectorized sum of 128 u8 counts using SIMD horizontal accumulation.
 #[inline]
-pub fn sum_counts_96(counts: &[u8; 96]) -> u16 {
+pub fn sum_counts_128(counts: &[u8; 128]) -> u16 {
     counts.iter().map(|&x| x as u16).sum()
 }

@@ -59,8 +59,8 @@ struct GpuEpisodeResult {
 }
 
 @group(0) @binding(0) var<uniform> rule: GpuRuleHeader;
-@group(0) @binding(1) var<storage, read> card_meta: array<GpuCardMeta, 96>;
-@group(0) @binding(2) var<storage, read> deck_template: array<u32, 256>;
+@group(0) @binding(1) var<storage, read> card_meta: array<GpuCardMeta, 128>;
+@group(0) @binding(2) var<storage, read> deck_template: array<u32, 384>;
 @group(0) @binding(3) var<storage, read_write> results: array<GpuEpisodeResult>;
 
 fn rng_next(state: ptr<function, vec2<u32>>) -> u32 {
@@ -82,14 +82,14 @@ fn rng_bounded(state: ptr<function, vec2<u32>>, bound: u32) -> u32 {
     return rng_next(state) % bound;
 }
 
-fn get_hand_count(hands: ptr<function, array<u32, 96>>, seat: u32, tid: u32) -> u32 {
-    let idx = seat * 24u + (tid >> 2u);
+fn get_hand_count(hands: ptr<function, array<u32, 128>>, seat: u32, tid: u32) -> u32 {
+    let idx = seat * 32u + (tid >> 2u);
     let shift = (tid & 3u) * 8u;
     return ((*hands)[idx] >> shift) & 0xFFu;
 }
 
-fn add_hand_count(hands: ptr<function, array<u32, 96>>, seat: u32, tid: u32, delta: i32) {
-    let idx = seat * 24u + (tid >> 2u);
+fn add_hand_count(hands: ptr<function, array<u32, 128>>, seat: u32, tid: u32, delta: i32) {
+    let idx = seat * 32u + (tid >> 2u);
     let shift = (tid & 3u) * 8u;
     let cur = i32(((*hands)[idx] >> shift) & 0xFFu);
     let nxt = u32(max(0, cur + delta)) & 0xFFu;
@@ -218,7 +218,7 @@ fn reg3_sub(v: vec4<u32>, t: u32, amt: u32) -> vec4<u32> {
 }
 
 fn check_tile_win_gpu(
-    hands: ptr<function, array<u32, 96>>,
+    hands: ptr<function, array<u32, 128>>,
     seat: u32,
     extra_tid: i32,
     num_types: u32
@@ -346,7 +346,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let _w = rng_next(&rng);
 
     let n_seats = min(rule.num_seats, 4u);
-    let tot = min(rule.total_cards, 256u);
+    let tot = min(rule.total_cards, 384u);
 
     // 1. Initialize First-Class `Money` Ledger + Opening Ante
     var money_bal = array<i32, 4>(rule.init_money, rule.init_money, rule.init_money, rule.init_money);
@@ -371,8 +371,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // 2. Deal & Optional All-Pass Redeal Loop
-    var deck: array<u32, 256>;
-    var hands: array<u32, 96>;
+    var deck: array<u32, 384>;
+    var hands: array<u32, 128>;
     var hand_totals = array<u32, 4>(0u, 0u, 0u, 0u);
     var team_id = array<u32, 4>(0u, 1u, 2u, 3u);
     var leader = 0u;
@@ -391,7 +391,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             deck[i] = deck[j];
             deck[j] = tmp;
         }
-        for (var k = 0u; k < 96u; k = k + 1u) {
+        for (var k = 0u; k < 128u; k = k + 1u) {
             hands[k] = 0u;
         }
         for (var s = 0u; s < 4u; s = s + 1u) {

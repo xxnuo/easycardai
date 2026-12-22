@@ -291,6 +291,11 @@ fn move_cards_by_type(
 }
 
 #[inline(always)]
+pub fn resolve_seat_ref_public(rule: &CompiledRule, st: &VmState, sr: SeatRef) -> u8 {
+    resolve_seat_ref(rule, st, sr)
+}
+
+#[inline(always)]
 fn resolve_seat_ref(rule: &CompiledRule, st: &VmState, sr: SeatRef) -> u8 {
     let n = st.num_seats.max(1);
     match sr {

@@ -20,6 +20,10 @@ use crate::pattern::parse_played_cards;
 use crate::scheduler::{HardwareInventory, HeterogeneousVmScheduler};
 use crate::simd_ops::FastRng;
 use crate::state::{ActionOp, VmAction, VmState};
+use crate::tokenizer::{
+    encode_episode_observation, EncodedModelInput, SymmetryPermuter, TokenHistoryStep,
+    DEFAULT_MAX_SEQ_LEN,
+};
 use crate::ts_frontend::{compile_rule_source, compile_ts_file, locate_workspace_root};
 
 const DEBUGGER_HTML: &str = include_str!("../ui/debugger.html");
@@ -47,6 +51,7 @@ pub struct InspectorSnapshot {
     pub legal_actions: Vec<FormattedActionItem>,
     pub events: Vec<EventLogEntry>,
     pub undo_depth: usize,
+    pub model_tokens: EncodedModelInput,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -127,7 +132,9 @@ struct BenchReq {
 struct DebuggerSession {
     rule: CompiledRule,
     state: VmState,
-    history: Vec<(VmState, Vec<EventLogEntry>)>,
+    perm: SymmetryPermuter,
+    token_history: Vec<TokenHistoryStep>,
+    history: Vec<(VmState, Vec<EventLogEntry>, usize)>,
     events: Vec<EventLogEntry>,
     rng: FastRng,
 }
@@ -135,9 +142,12 @@ struct DebuggerSession {
 impl DebuggerSession {
     fn new(rule: CompiledRule, seed: u64, custom_balances: Option<&[i64]>) -> Self {
         let state = new_episode_with_balances(&rule, seed, custom_balances);
+        let perm = SymmetryPermuter::from_seed(&rule, seed, true);
         Self {
             rule,
             state,
+            perm,
+            token_history: Vec::new(),
             history: Vec::new(),
             events: Vec::new(),
             rng: FastRng::from_seed(seed ^ 0xCAFE_BABE_1234_5678),
@@ -149,6 +159,15 @@ impl DebuggerSession {
         let observation = observe_state(&self.rule, &self.state, obs_clamped);
         let mut acts = Vec::with_capacity(128);
         legal_actions(&self.rule, &self.state, &mut acts);
+        let model_tokens = encode_episode_observation(
+            &self.rule,
+            &self.state,
+            &self.token_history,
+            &acts,
+            obs_clamped,
+            &self.perm,
+            Some(DEFAULT_MAX_SEQ_LEN),
+        );
         let formatted = acts
             .iter()
             .enumerate()
@@ -168,14 +187,18 @@ impl DebuggerSession {
             legal_actions: formatted,
             events: self.events.clone(),
             undo_depth: self.history.len(),
+            model_tokens,
         }
     }
 
     fn apply_action(&mut self, act: VmAction) {
-        self.history.push((self.state, self.events.clone()));
+        self.history
+            .push((self.state, self.events.clone(), self.token_history.len()));
         if self.history.len() > 600 {
             self.history.remove(0);
         }
+        let tok_step = TokenHistoryStep::record_before_step(&self.rule, &self.state, act);
+        self.token_history.push(tok_step);
         if let Some(ev) = step(&self.rule, &mut self.state, act) {
             let cards_txt = format_card_pairs(&self.rule, &ev.moved_cards);
             let text = if cards_txt.is_empty() {
@@ -485,9 +508,10 @@ fn handle_http_connection(
             let req: ObserveReq =
                 serde_json::from_slice(body_bytes).map_err(|e| format!("Bad JSON: {}", e))?;
             let mut guard = session.lock().unwrap();
-            if let Some((prev_st, prev_evs)) = guard.history.pop() {
+            if let Some((prev_st, prev_evs, prev_tok_len)) = guard.history.pop() {
                 guard.state = prev_st;
                 guard.events = prev_evs;
+                guard.token_history.truncate(prev_tok_len);
             }
             let snap = guard.snapshot(req.observer_seat);
             let json = serde_json::to_vec(&snap).map_err(|e| e.to_string())?;

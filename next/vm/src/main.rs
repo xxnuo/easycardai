@@ -7,6 +7,9 @@ use unicard_vm::machine::{legal_actions, new_episode, observe_state, step};
 use unicard_vm::scheduler::HeterogeneousVmScheduler;
 use unicard_vm::server::{discover_external_games, format_action_human, run_debugger_server};
 use unicard_vm::simd_ops::FastRng;
+use unicard_vm::tokenizer::{
+    encode_episode_observation, SymmetryPermuter, TokenHistoryStep, DEFAULT_MAX_SEQ_LEN,
+};
 use unicard_vm::ts_frontend::{compile_ts_file, locate_workspace_root};
 
 fn main() {
@@ -52,6 +55,8 @@ fn main() {
             let mut rule_name = "first".to_string();
             let mut seed: u64 = 42;
             let mut max_print_steps: usize = 12;
+            let mut show_tokens = false;
+            let mut max_seq_len: Option<usize> = Some(DEFAULT_MAX_SEQ_LEN);
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -67,10 +72,23 @@ fn main() {
                         max_print_steps = args[i + 1].parse().unwrap_or(12);
                         i += 2;
                     }
+                    "--tokens" => {
+                        show_tokens = true;
+                        i += 1;
+                    }
+                    "--max-seq-len" if i + 1 < args.len() => {
+                        let raw = &args[i + 1];
+                        max_seq_len = if raw == "none" || raw == "0" {
+                            None
+                        } else {
+                            Some(raw.parse().unwrap_or(DEFAULT_MAX_SEQ_LEN))
+                        };
+                        i += 2;
+                    }
                     _ => i += 1,
                 }
             }
-            if let Err(e) = run_cli_inspect(&rule_name, seed, max_print_steps) {
+            if let Err(e) = run_cli_inspect(&rule_name, seed, max_print_steps, show_tokens, max_seq_len) {
                 eprintln!("inspect error: {}", e);
                 std::process::exit(1);
             }
@@ -100,11 +118,11 @@ fn main() {
         }
 
         _ => {
-            println!("UniCard-VM v0.4: Pure 5-Primitive Card VM (Card / Zone / Money / Pattern / Block)");
+            println!("UniCard-VM v0.5: Pure 5-Primitive Card VM + |V|=1024 Pure-Integer Model Tokenizer");
             println!("Usage:");
             println!("  unicard-vm check-ts [games_dir|file.ts]    Compile & verify external TypeScript programs");
             println!("  unicard-vm bench [--rule all|key|file.ts] [--episodes 16384]");
-            println!("  unicard-vm inspect [--rule key|file.ts] [--seed 42] [--steps 12]");
+            println!("  unicard-vm inspect [--rule key|file.ts] [--seed 42] [--steps 12] [--tokens] [--max-seq-len 2048|none]");
             println!("  unicard-vm serve [--host 127.0.0.1] [--port 8765]");
         }
     }
@@ -238,10 +256,18 @@ fn run_cli_bench(rule_filter: &str, episodes: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn run_cli_inspect(rule_arg: &str, seed: u64, max_steps: usize) -> Result<(), String> {
+fn run_cli_inspect(
+    rule_arg: &str,
+    seed: u64,
+    max_steps: usize,
+    show_tokens: bool,
+    max_seq_len: Option<usize>,
+) -> Result<(), String> {
     let rules = load_programs_by_arg(rule_arg)?;
     let (_, rule) = &rules[0];
     let mut st = new_episode(rule, seed);
+    let perm = SymmetryPermuter::from_seed(rule, seed, true);
+    let mut tok_hist: Vec<TokenHistoryStep> = Vec::new();
     let mut rng = FastRng::from_seed(seed ^ 0x1357_9BDF);
     let mut acts = Vec::new();
 
@@ -265,7 +291,33 @@ fn run_cli_inspect(rule_arg: &str, seed: u64, max_steps: usize) -> Result<(), St
         );
         let pick = rng.next_bounded(acts.len());
         let chosen = acts[pick];
+        if show_tokens {
+            let enc = encode_episode_observation(
+                rule,
+                &st,
+                &tok_hist,
+                &acts,
+                Some(st.current_seat),
+                &perm,
+                max_seq_len,
+            );
+            let tail_len = enc.sequence_tokens.len().min(20);
+            let tail_slice = &enc.sequence_tokens[(enc.sequence_tokens.len() - tail_len)..];
+            println!(
+                "   [Model Tokens |V|={}, max_len={:?}] total={} (prefix={}, hist={}, decision={}, trunc_steps={}) | tail_u16={:?} | act_u16={:?}",
+                enc.vocab_size,
+                enc.max_seq_len,
+                enc.total_seq_len,
+                enc.static_prefix_len,
+                enc.history_section_len,
+                enc.decision_frame_len,
+                enc.truncated_history_steps,
+                tail_slice,
+                enc.legal_action_tokens[pick]
+            );
+        }
         println!("   -> Action #{}: {}", pick, format_action_human(rule, &chosen));
+        tok_hist.push(TokenHistoryStep::record_before_step(rule, &st, chosen));
         let _ = step(rule, &mut st, chosen);
     }
     Ok(())

@@ -87,11 +87,10 @@ impl CompiledRule {
             }
         }
 
-        let (canonical_ir_tokens, rule_probe) =
-            Self::pass2_canonicalize_and_probe(&spec, total_cards);
+        let rule_probe = Self::pass2_compute_probe(&spec, total_cards);
         let lowered_ir = Self::pass3_lower_ir_ops(&spec, &block_edges);
 
-        Ok(Self {
+        let mut compiled = Self {
             num_types: spec.cards.len(),
             spec,
             block_edges,
@@ -104,9 +103,12 @@ impl CompiledRule {
             distinct_ranks,
             group_coord_mask,
             any_coord_mask,
-            canonical_ir_tokens,
+            canonical_ir_tokens: Vec::new(),
             rule_probe,
-        })
+        };
+        let id_perm = crate::tokenizer::SymmetryPermuter::identity(&compiled);
+        compiled.canonical_ir_tokens = crate::tokenizer::encode_static_prefix(&compiled, &id_perm);
+        Ok(compiled)
     }
 
     /// Pass 1: Static Conservation, Reference Bounds & Basic-Block Control-Flow Linking.
@@ -465,69 +467,13 @@ impl CompiledRule {
         }
     }
 
-    /// Pass 2: Canonical Structural IR Tokens & 16-Dim Feature Probe.
-    fn pass2_canonicalize_and_probe(spec: &RuleSpec, total_cards: u16) -> (Vec<u16>, [f32; 16]) {
-        let mut toks = Vec::with_capacity(144);
-        toks.push(96);
-        toks.push(224 + (spec.num_seats as u16).min(31));
-        toks.push(match spec.partition_mode {
-            PartitionMode::Independent => 97,
-            PartitionMode::AlternatingPairs => 98,
-            PartitionMode::DynamicPivotVsRest => 99,
-        });
-        toks.push(100 + ((total_cards / 8) as u16).min(20));
-
-        let money_flags = (!spec.money.allow_negative as u16)
-            | ((spec.money.cap_win_by_own_money as u16) << 1)
-            | ((spec.money.max_payout.is_some() as u16) << 2)
-            | (((spec.money.ante > 0) as u16) << 3);
-        toks.push(160 + money_flags);
-
-        toks.push(match (&spec.wild_selector, spec.setup.marker_wild) {
-            (_, MarkerWildSpec::RevealSourceTopMatchRank { .. }) => 125,
-            (WildSelector::None, _) => 121,
-            (WildSelector::FixedIds(_), _) => 122,
-            (WildSelector::MatchGroupAndRankReg { .. }, _) => 123,
-            (WildSelector::MatchRankReg { .. }, _) => 124,
-        });
-
-        let mut pat_sigs: Vec<(u8, u8)> = spec
-            .subset_patterns
-            .iter()
-            .map(|m| (m.tier, m.macro_bucket))
-            .collect();
-        pat_sigs.sort_unstable();
-        for (tier, bucket) in pat_sigs {
-            toks.push(128 + (tier as u16).min(15));
-            toks.push(208 + (bucket as u16).min(31));
-        }
-        toks.push(144 + (spec.partition_patterns.len() as u16).min(7));
-
-        for blk in &spec.blocks {
-            let b_tok = match &blk.kind {
-                BlockKind::GuardJump { .. } => 149,
-                BlockKind::SequentialTransferCard { .. } => 150,
-                BlockKind::SimultaneousRotateCards { .. } => 151,
-                BlockKind::SequentialAuction { .. } => 152,
-                BlockKind::SimultaneousOptions { .. } => 153,
-                BlockKind::SubsetCompareLoop { allow_pass, .. } => {
-                    if *allow_pass {
-                        154
-                    } else {
-                        155
-                    }
-                }
-                BlockKind::DrawInterruptLoop { .. } => 156,
-            };
-            toks.push(b_tok);
-        }
-        toks.push(159);
-
+    /// Pass 2: Compute 16-Dim Normalized Rule Feature Probe (canonical IR tokens emitted via `tokenizer::encode_static_prefix`).
+    fn pass2_compute_probe(spec: &RuleSpec, total_cards: u16) -> [f32; 16] {
         let mut p = [0.0f32; 16];
         let tot = (total_cards as f32).max(1.0);
         let dealt = (spec.setup.deal_per_seat as f32) * (spec.num_seats as f32);
         p[0] = spec.num_seats as f32 / 10.0;
-        p[1] = tot / 162.0;
+        p[1] = tot / 384.0;
         p[2] = (spec.setup.deal_per_seat as f32) / tot;
         p[3] = ((tot - dealt).max(0.0)) / tot;
         p[4] = (spec.setup.aux1_cards as f32 + spec.setup.source_tail_reserve as f32) / tot;
@@ -560,7 +506,7 @@ impl CompiledRule {
             }
         }
 
-        (toks, p)
+        p
     }
 
     /// Pass 3: Lower Basic-Block Graph into flat inspectable `IrOp` stream.

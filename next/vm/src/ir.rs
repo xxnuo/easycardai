@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::money::MoneyRuleSpec;
 
-pub const MAX_CARDS: usize = 256;
-pub const MAX_TYPES: usize = 96;
+pub const MAX_CARDS: usize = 384;
+pub const MAX_TYPES: usize = 128;
 pub const MAX_ZONES: usize = 28;
 pub const MAX_SEATS: usize = 10;
 pub const MAX_MEM_SLOTS: usize = 8;
@@ -134,16 +134,16 @@ pub enum InitialActorPolicy {
 pub struct SetupSpec {
     #[serde(default)]
     pub shuffle_cluster_kappa: u8,
-    pub deal_per_seat: u8,
+    pub deal_per_seat: u16,
     /// Cards dealt face-down into `Aux[0]` (available for transfer to a seat during `Block` execution).
     #[serde(default)]
-    pub aux0_cards: u8,
+    pub aux0_cards: u16,
     /// Cards dealt face-down into `Aux[1]` (isolated blind reserve).
     #[serde(default)]
-    pub aux1_cards: u8,
+    pub aux1_cards: u16,
     /// Unreachable tail reserve kept at the end of `Source`.
     #[serde(default)]
-    pub source_tail_reserve: u8,
+    pub source_tail_reserve: u16,
     /// Initial scalar register assignments `(reg_idx, value)`.
     #[serde(default)]
     pub init_regs: Vec<(u8, i32)>,
@@ -425,10 +425,10 @@ pub enum IrOp {
         max_payout: Option<i64>,
     },
     ZoneDeal {
-        per_seat: u8,
-        aux0: u8,
-        aux1: u8,
-        source_tail_reserve: u8,
+        per_seat: u16,
+        aux0: u16,
+        aux1: u16,
+        source_tail_reserve: u16,
     },
     BlockLabel {
         pc: u8,

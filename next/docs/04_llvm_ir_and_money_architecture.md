@@ -31,3 +31,12 @@
 2. **双重强类型与 Schema 拦截**：
    - TypeScript 层：`tsconfig.json` 开启 `strict: true` 与 `exactOptionalPropertyTypes: true`，配合 `stdlib/core.ts` 运行期键值白名单检查。
    - Rust IR 层：全部 `RuleSpec` 结构体开启 `#[serde(deny_unknown_fields)]`，Pass 1 静态证明牌数守恒、牌 ID 引用不越界、基本块标签唯一且 `GuardJump` 无死循环。
+
+## 4. v0.5 物理容量上限与 `|V| = 1024` 纯整数无先验模型分词层
+
+1. **物理容量上限（6 副牌 / 全 `u128` 向量对齐）**：
+   - `MAX_TYPES = 128`：吃满 `u128` 全部 128 个比特位，与 `2×AVX-512`（`2×64B`）、`4×AVX2`（`4×32B`）、`8×ARM64 NEON`（`8×16B`）及 WGSL 每座位 `32×u32` 打包手牌精确对齐。
+   - `MAX_CARDS = 384`：`SetupSpec` 与 WGSL 牌堆模板扩至 `384` 张实体牌，完整覆盖 1~6 副牌体系（含 4~6 副牌够级、保皇 324 张、以及 108 张两副扑克坐标无武将版《三国杀》）。
+2. **`src/tokenizer.rs`（`|V| = 1024` `u16` 纯整数闭集词表 + 单局随机对称双射）**：
+   - **零文本泄露数学保证**：完全不读取 `RuleSpec.title`、`CardDef.label`、`Pattern.name` 或 `Block.id`；所有牌型经单局种子 `SymmetryPermuter` 随机双射至 `0..127` 且等价 `group` 随机置换，静态牌表行与多集对均按置换后 `card_tok` 升序排列。
+   - **`max_seq_len: Option<usize>`（默认 `Some(2048)`）头尾保留动态滑窗**：超长局超出 `2048` 时 100% 锁定头部静态前缀（完整规则+牌表）与尾部当前决策帧（本人暗牌+精确未知牌池守恒向量+座位/资金锚点），仅整步滑出最早历史事件并标记 `TOK_HISTORY_TRUNCATED`。

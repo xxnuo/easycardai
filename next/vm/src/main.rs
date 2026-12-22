@@ -4,11 +4,10 @@ use std::time::Instant;
 
 use unicard_vm::compiler::CompiledRule;
 use unicard_vm::machine::{legal_actions, new_episode, observe_state, step};
-use unicard_vm::presets::all_builtin_rule_specs;
 use unicard_vm::scheduler::HeterogeneousVmScheduler;
-use unicard_vm::server::{format_action_human, run_debugger_server};
+use unicard_vm::server::{discover_external_games, format_action_human, run_debugger_server};
 use unicard_vm::simd_ops::FastRng;
-use unicard_vm::ts_frontend::compile_rule_source;
+use unicard_vm::ts_frontend::{compile_ts_file, locate_workspace_root};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -19,8 +18,8 @@ fn main() {
             let target = args
                 .get(2)
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("rules"));
-            if let Err(e) = check_ts_rules(&target) {
+                .unwrap_or_else(|| PathBuf::from("games"));
+            if let Err(e) = check_ts_programs(&target) {
                 eprintln!("check-ts error:\n{}", e);
                 std::process::exit(1);
             }
@@ -50,7 +49,7 @@ fn main() {
         }
 
         "inspect" => {
-            let mut rule_name = "doudizhu_54".to_string();
+            let mut rule_name = "first".to_string();
             let mut seed: u64 = 42;
             let mut max_print_steps: usize = 12;
             let mut i = 2;
@@ -101,9 +100,9 @@ fn main() {
         }
 
         _ => {
-            println!("UniCard-VM v0.3: Zero-Prior Heterogeneous Card VM (Embedded TypeScript Frontend)");
+            println!("UniCard-VM v0.4: Pure 5-Primitive Card VM (Card / Zone / Money / Pattern / Block)");
             println!("Usage:");
-            println!("  unicard-vm check-ts [rules_dir|file.ts]    Compile & verify TypeScript rules (Oxc + Boa + IR Passes)");
+            println!("  unicard-vm check-ts [games_dir|file.ts]    Compile & verify external TypeScript programs");
             println!("  unicard-vm bench [--rule all|key|file.ts] [--episodes 16384]");
             println!("  unicard-vm inspect [--rule key|file.ts] [--seed 42] [--steps 12]");
             println!("  unicard-vm serve [--host 127.0.0.1] [--port 8765]");
@@ -111,29 +110,42 @@ fn main() {
     }
 }
 
-fn load_rules_by_arg(arg: &str) -> Result<Vec<(String, CompiledRule)>, String> {
-    let builtins = all_builtin_rule_specs();
-    if arg == "all" {
-        let mut list = Vec::new();
-        for (k, spec) in builtins {
-            list.push((k.to_string(), CompiledRule::compile(spec)?));
+fn load_programs_by_arg(arg: &str) -> Result<Vec<(String, CompiledRule)>, String> {
+    if Path::new(arg).is_file() {
+        let compiled = compile_ts_file(Path::new(arg))?;
+        return Ok(vec![(arg.to_string(), compiled)]);
+    }
+    let ws_root = locate_workspace_root(None);
+    let candidate = ws_root.join("games").join(format!("{}.ts", arg));
+    if candidate.is_file() {
+        return Ok(vec![(arg.to_string(), compile_ts_file(&candidate)?)]);
+    }
+    if arg == "all" || arg == "first" {
+        let discovered = discover_external_games(&ws_root)?;
+        if discovered.is_empty() {
+            return Err(format!("No .ts files found in {}/games", ws_root.display()));
         }
-        return Ok(list);
+        let mut items: Vec<(String, CompiledRule)> =
+            discovered.into_iter().map(|(k, _, c)| (k, c)).collect();
+        if arg == "first" {
+            items.truncate(1);
+        }
+        return Ok(items);
     }
-    if let Some((k, spec)) = builtins.into_iter().find(|(k, _)| *k == arg) {
-        return Ok(vec![(k.to_string(), CompiledRule::compile(spec)?)]);
-    }
-    let text = fs::read_to_string(arg).map_err(|e| format!("Failed reading {}: {}", arg, e))?;
-    let compiled = compile_rule_source(&text, arg)?;
-    Ok(vec![(arg.to_string(), compiled)])
+    Err(format!(
+        "Program '{}' not found as a file path or under {}/games/{}.ts",
+        arg,
+        ws_root.display(),
+        arg
+    ))
 }
 
-fn check_ts_rules(target: &Path) -> Result<(), String> {
+fn check_ts_programs(target: &Path) -> Result<(), String> {
     let mut files = Vec::new();
     if target.is_file() {
         files.push(target.to_path_buf());
     } else {
-        for entry in fs::read_dir(target).map_err(|e| e.to_string())? {
+        for entry in fs::read_dir(target).map_err(|e| format!("{}: {}", target.display(), e))? {
             let entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
@@ -146,27 +158,23 @@ fn check_ts_rules(target: &Path) -> Result<(), String> {
     }
 
     if files.is_empty() {
-        return Err(format!("No .ts rule files found in {}", target.display()));
+        return Err(format!("No .ts files found in {}", target.display()));
     }
 
     for path in files {
         let t0 = Instant::now();
-        let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let fname = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("rule.ts");
-        let compiled = compile_rule_source(&src, fname)?;
+        let compiled = compile_ts_file(&path)?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let rep = compiled.report();
         println!(
-            "[TS -> IR OK in {:.2}ms] {} -> {} ({} seats, {} types, {} cards, {} IR tokens | Money: {})",
+            "[TS -> 5-Primitive IR OK in {:.2}ms] {} -> {} ({} seats, {} card types, {} cards, {} blocks, {} IR tokens | Money: {})",
             ms,
             path.display(),
             rep.title,
             rep.num_seats,
             rep.num_types,
             rep.total_cards,
+            compiled.spec.blocks.len(),
             rep.canonical_token_len,
             rep.money_mode_summary
         );
@@ -192,10 +200,10 @@ fn run_cli_bench(rule_filter: &str, episodes: u32) -> Result<(), String> {
     }
     println!("=========================================================================");
 
-    let rules = load_rules_by_arg(rule_filter)?;
+    let rules = load_programs_by_arg(rule_filter)?;
     for (key, rule) in rules {
         let rep = sched.benchmark_suite(&rule, episodes);
-        println!("\n>>> Rule [{}]: {}", key, rep.rule_title);
+        println!("\n>>> Program [{}]: {}", key, rep.rule_title);
         println!(
             "{:<48} | {:>12} | {:>14} | {:>9}",
             "Backend", "Episodes/s", "Steps/s", "Time(ms)"
@@ -231,7 +239,7 @@ fn run_cli_bench(rule_filter: &str, episodes: u32) -> Result<(), String> {
 }
 
 fn run_cli_inspect(rule_arg: &str, seed: u64, max_steps: usize) -> Result<(), String> {
-    let rules = load_rules_by_arg(rule_arg)?;
+    let rules = load_programs_by_arg(rule_arg)?;
     let (_, rule) = &rules[0];
     let mut st = new_episode(rule, seed);
     let mut rng = FastRng::from_seed(seed ^ 0x1357_9BDF);
@@ -245,8 +253,9 @@ fn run_cli_inspect(rule_arg: &str, seed: u64, max_steps: usize) -> Result<(), St
         let obs = observe_state(rule, &st, Some(st.current_seat));
         legal_actions(rule, &st, &mut acts);
         println!(
-            "[Step {}] Seat {} (Mode {:?}, Hand={}, Money={}, Legal={}, Conservation={})",
+            "[Step {}] Block @{} | Seat {} (Mode {:?}, Private={}, Money={}, Legal={}, Conservation={})",
             step_i,
+            obs.block_id,
             st.current_seat,
             st.pending_mode,
             obs.seats[st.current_seat as usize].hand_count,

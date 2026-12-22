@@ -1,7 +1,11 @@
-//! Declarative Rule Frontend (`RuleSpec`) & Typed Mid-Level IR (`UniCardIrProgram`).
+//! Pure Zero-Prior Virtual Machine IR (`RuleSpec` & `IrOp`).
 //!
-//! Built around 4 restrained First-Class Objects (`Zone`, `Money`, `Pattern`, `Turn`)
-//! following an LLVM-inspired 3-stage design (`Frontend -> Typed IR & Passes -> Multi-Target Backends`).
+//! Built strictly on 5 mathematical/physical First-Class Citizens with ZERO game-specific priors:
+//! 1. `Card` (`CardDef`, `WildSelector`, `RankRemap`, `MarkerWildSpec`): Discrete integer attribute table.
+//! 2. `Zone` (`SetupSpec`, `PartitionMode`, `InitialActorPolicy`): Physical card containers & FOSG visibility masks.
+//! 3. `Money` (`MoneyRuleSpec` & `regs[0..16]`): Solvency-bounded zero-sum ledger, pot, & scalar registers.
+//! 4. `Pattern` (`SubsetPatternSpec`, `PartitionPatternSpec`): Bitboard multiset extraction & exact-cover operators.
+//! 5. `Block` (`BlockSpec`, `BlockKind`, `GuardCond`): Labeled basic-block control-flow graph & turn scheduler.
 
 use serde::{Deserialize, Serialize};
 
@@ -12,40 +16,8 @@ pub const MAX_TYPES: usize = 96;
 pub const MAX_ZONES: usize = 28;
 pub const MAX_SEATS: usize = 10;
 pub const MAX_MEM_SLOTS: usize = 8;
-pub const MAX_COUNTERS: usize = 16;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RuleSpec {
-    /// Human-readable rule title for debugger display only (ignored by VM execution).
-    #[serde(default)]
-    pub title: String,
-    pub num_seats: u8,
-    #[serde(default = "default_max_steps")]
-    pub max_steps_guard: u16,
-    pub deck: Vec<CardTypeSpec>,
-    pub team_mode: TeamModeSpec,
-
-    /// First-class `Money` ledger configuration (replaces ad-hoc stack/cap fields).
-    #[serde(default)]
-    pub money: MoneyRuleSpec,
-
-    /// Legacy compatibility aliases (if present in v0.1 JSON, folded into `money` during Pass 1).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_stack: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stack_cap: Option<i64>,
-
-    #[serde(default)]
-    pub wild_rule: WildRuleSpec,
-    #[serde(default)]
-    pub rank_boost: RankBoostSpec,
-    #[serde(default)]
-    pub subset_melds: Vec<SubsetMeldSpec>,
-    #[serde(default)]
-    pub partition_wins: Vec<PartitionWinSpec>,
-    pub setup: SetupPhaseSpec,
-    pub phases: Vec<PhaseSpec>,
-}
+pub const MAX_REGS: usize = 16;
+pub const MAX_BLOCKS: usize = 32;
 
 fn default_max_steps() -> u16 {
     600
@@ -55,294 +27,432 @@ fn default_one_u8() -> u8 {
     1
 }
 
+/// Top-level compiled VM program specification emitted by `stdlib/core.ts` (or custom `.ts` frontends).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CardTypeSpec {
+#[serde(deny_unknown_fields)]
+pub struct RuleSpec {
+    /// Human-readable program label for inspector UI only (ignored by VM execution).
+    #[serde(default)]
+    pub title: String,
+    pub num_seats: u8,
+    #[serde(default = "default_max_steps")]
+    pub max_steps_guard: u16,
+    /// Citizen 1: Discrete `Card` attribute table (`0..K`).
+    pub cards: Vec<CardDef>,
+    /// Seat partition topology (`Independent`, `AlternatingPairs`, or `DynamicPivotVsRest`).
+    pub partition_mode: PartitionMode,
+    /// Citizen 3: `Money` ledger configuration.
+    #[serde(default)]
+    pub money: MoneyRuleSpec,
+    /// Dynamic runtime wildcard selector over `Card` attributes / registers.
+    #[serde(default)]
+    pub wild_selector: WildSelector,
+    /// Dynamic runtime rank remapping over `Card` attributes / registers.
+    #[serde(default)]
+    pub rank_remap: RankRemap,
+    /// Citizen 4a: Multiset subset extraction & partial-order comparison operators.
+    #[serde(default)]
+    pub subset_patterns: Vec<SubsetPatternSpec>,
+    /// Citizen 4b: Multiset exact-partition predicates.
+    #[serde(default)]
+    pub partition_patterns: Vec<PartitionPatternSpec>,
+    /// Citizen 2: Initial `Zone` distribution & visibility configuration.
+    pub setup: SetupSpec,
+    /// Citizen 5: Labeled Basic-Block Control-Flow Graph (`blocks[0]` is the entry block).
+    pub blocks: Vec<BlockSpec>,
+}
+
+/// Citizen 1 (`Card`): Pure discrete card type row with generic integer attributes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardDef {
     pub id: u8,
     pub label: String,
-    pub suit: i16,
-    pub base_power: i16,
-    pub seq_coords: [i8; 2],
+    /// Partition group attribute (e.g., `0..G-1`, or `-1` for ungrouped).
+    pub group: i16,
+    /// Primary comparison rank attribute.
+    pub rank: i16,
+    /// Up to 2 integer adjacency coordinates (`-1` = non-adjacent).
+    pub coords: [i8; 2],
+    /// Scalar point attribute attached to each copy of this card type.
     #[serde(default)]
-    pub points: i16,
+    pub score: i16,
+    /// Physical multiplicity in the closed universe `U`.
     pub count: u8,
+    /// Physical card-back equivalence class (`0..15`).
     #[serde(default)]
-    pub back_tag: u8,
+    pub back_group: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TeamModeSpec {
-    FreeForAll,
-    FixedAlternating2Teams,
-    DynamicAuction1vRest,
+pub enum PartitionMode {
+    Independent,
+    AlternatingPairs,
+    DynamicPivotVsRest,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub enum WildRuleSpec {
+pub enum WildSelector {
     #[default]
     None,
-    FixedTypes(Vec<u8>),
-    SuitAndPowerReg { suit: i16, rank_reg: u8 },
-    PowerRegOnly { rank_reg: u8 },
+    FixedIds(Vec<u8>),
+    MatchGroupAndRankReg { group: i16, reg: u8 },
+    MatchRankReg { reg: u8 },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub enum RankBoostSpec {
+pub enum RankRemap {
     #[default]
     None,
-    MatchBasePowerReg { rank_reg: u8, boosted_power: i16 },
+    MatchRankReg { reg: u8, mapped_rank: i16 },
 }
 
-/// Dynamic setup-time random indicator flip -> wildcard activation (e.g. 天地癞子 / 翻混牌).
+/// Optional episode-opening random `Marker` card reveal driving wildcard activation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum IndicatorWildSpec {
+pub enum MarkerWildSpec {
     #[default]
     None,
-    /// Peeks 1 random indicator card from `Stock` (into public `Indicator` zone or revealed top)
-    /// and marks all cards matching its `base_power` (and optionally cyclic `next_power` in `min_power..=max_power`) as wild!
-    FlipMatchBasePower {
-        include_cyclic_next: bool,
-        min_power: i16,
-        max_power: i16,
+    RevealSourceTopMatchRank {
+        cyclic_next: bool,
+        min_rank: i16,
+        max_rank: i16,
     },
 }
 
-/// Declarative first-seat selection policy after dealing.
+/// Declarative initial actor selection policy after `Zone` initialization.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FirstSeatPolicy {
+pub enum InitialActorPolicy {
     #[default]
     Random,
     FixedSeat(u8),
-    /// Seat holding at least 1 copy of `type_id` leads first (e.g., holder of ♥3 / ♦3 leads!).
-    HolderOfCardType(u8),
+    HolderOfCard(u8),
 }
 
+/// Citizen 2 (`Zone` initialization): Shuffles universe `U` into `Source` and deals into addressable `Zone`s.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupSpec {
+    #[serde(default)]
+    pub shuffle_cluster_kappa: u8,
+    pub deal_per_seat: u8,
+    /// Cards dealt face-down into `Aux[0]` (available for transfer to a seat during `Block` execution).
+    #[serde(default)]
+    pub aux0_cards: u8,
+    /// Cards dealt face-down into `Aux[1]` (isolated blind reserve).
+    #[serde(default)]
+    pub aux1_cards: u8,
+    /// Unreachable tail reserve kept at the end of `Source`.
+    #[serde(default)]
+    pub source_tail_reserve: u8,
+    /// Initial scalar register assignments `(reg_idx, value)`.
+    #[serde(default)]
+    pub init_regs: Vec<(u8, i32)>,
+    #[serde(default)]
+    pub marker_wild: MarkerWildSpec,
+    #[serde(default)]
+    pub initial_actor: InitialActorPolicy,
+    /// Optional external seat ordering `[0..N)` carried from an outer series/match.
+    #[serde(default)]
+    pub prior_order: Vec<u8>,
+}
+
+/// Secondary tuple attachment mode for `SubsetPatternKind::AdjacencyChain`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WingSpec {
+pub enum AttachmentSpec {
     #[default]
     None,
-    SinglePerGroup,
-    TwoSinglesForOneGroup,
-    PairPerGroup,
-    TwoPairsForOneGroup,
+    SinglePerStep,
+    TwoSinglesTotal,
+    PairPerStep,
+    TwoPairsTotal,
 }
 
+/// Citizen 4a (`SubsetPattern`): Algebraic multiset subset extractor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum SubsetMeldKind {
-    Run {
+pub enum SubsetPatternKind {
+    AdjacencyChain {
         len_min: u8,
         len_max: u8,
-        count_per_step: u8,
+        tuple_size: u8,
         step_delta: u8,
-        use_seq_coords: bool,
-        max_power_allowed: i16,
-        same_suit: bool,
+        use_coords: bool,
+        max_rank: i16,
+        same_group: bool,
         allow_wild: bool,
-        pure_no_wild_only: bool,
-        wing: WingSpec,
+        pure_only: bool,
+        attach: AttachmentSpec,
     },
-    ScaledMultiplicityBomb {
-        min_count: u8,
-        max_count: u8,
-        max_power_allowed: i16,
+    UniformTupleScale {
+        min_len: u8,
+        max_len: u8,
+        max_rank: i16,
         tier_base: u8,
         tier_step: u8,
         allow_wild: bool,
-        wild_tier_penalty: u8,
+        wild_tier_offset: u8,
     },
-    ExactTypeCounts {
+    ExactMultiset {
         required: Vec<(u8, u8)>,
     },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SubsetMeldSpec {
+#[serde(deny_unknown_fields)]
+pub struct SubsetPatternSpec {
     pub id: u8,
     pub name: String,
     pub macro_bucket: u8,
     pub tier: u8,
-    pub kind: SubsetMeldKind,
+    pub kind: SubsetPatternKind,
 }
 
+/// Citizen 4b (`PartitionPattern`): Exact multiset cover predicate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum PartitionWinSpec {
-    StandardMeldsAndPair {
+pub enum PartitionPatternSpec {
+    ChainTuplePlusPair {
         name: String,
-        sequence_suits_mask: u16,
+        chain_groups_mask: u16,
         allow_triplets: bool,
     },
-    ExactPairs {
+    UniformPairs {
         name: String,
-        total_pairs: u8,
-        allow_four_as_two_pairs: bool,
+        pair_count: u8,
+        allow_quad_as_two: bool,
     },
-    UniqueSetPlusOneDup {
+    CoverSetPlusOneDup {
         name: String,
-        required_types: Vec<u8>,
+        required_ids: Vec<u8>,
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SetupPhaseSpec {
-    #[serde(default)]
-    pub shuffle_cluster_kappa: u8,
-    pub deal_per_seat: u8,
-    #[serde(default)]
-    pub bonus_zone_cards: u8,
-    #[serde(default)]
-    pub dead_pool_cards: u8,
-    #[serde(default)]
-    pub dead_wall_reserve: u8,
-    #[serde(default)]
-    pub init_counters: Vec<(u8, i32)>,
-    #[serde(default)]
-    pub indicator_wild: IndicatorWildSpec,
-    #[serde(default)]
-    pub first_seat_policy: FirstSeatPolicy,
-    /// Optional previous-round finish order (`[1st_seat, ..., last_seat]`) driving Tribute stages.
-    #[serde(default)]
-    pub previous_finish_order: Vec<u8>,
+/// Indirect seat reference resolved dynamically at block runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SeatRef {
+    Fixed(u8),
+    CurrentActor,
+    PivotSeat,
+    /// Indexes into `setup.prior_order`: `0` = first, `1` = second, `-1` = last, `-2` = second-last.
+    PriorOrderIndex(i8),
 }
 
+/// Boolean predicate evaluated by `BlockKind::GuardJump`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ClimbingTerminationSpec {
-    FirstSeatReachesThreshold {
-        non_leader_handicap_reg: Option<u8>,
+pub enum GuardCond {
+    PriorOrderMinLen(u8),
+    SamePartitionGroup { a: SeatRef, b: SeatRef },
+    PartitionCardCountAtLeast {
+        seat: SeatRef,
+        card_id: u8,
+        min_count: u8,
     },
-    TeamCompleteFinish,
+    SeatCardCountAtLeast {
+        seat: SeatRef,
+        card_id: u8,
+        min_count: u8,
+    },
+    RegAtLeast {
+        reg: u8,
+        min_val: i32,
+    },
 }
 
-/// Declarative end-of-game `Money.scale` multiplier triggers (e.g. Spring / Anti-Spring).
+/// Filter selecting legal cards from a seat's private `Zone` in `SequentialTransferCard`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MoneyMultTriggerSpec {
-    /// Leader won and all non-leader seats played 0 hands (春天).
-    LeaderWinAndOpponentsZeroPlays { factor: i32 },
-    /// Non-leader team won and leader played <= 1 hand (反春天).
-    NonLeaderWinAndLeaderAtMostOnePlay { factor: i32 },
+pub enum CardSelectFilter {
+    HighestEffRankNonWild,
+    BaseRankAtMost(i16),
+    AnyCount { count: u8, same_group: bool },
+}
+
+/// FOSG visibility rule applied when transferring cards between `Zone`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VisibilityMode {
+    PublicAll,
+    SharedPair,
+    TargetOnly,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub enum ClimbingSettlementSpec {
-    /// Winner team collects `base_score * global_mult * mult[leader] * mult[peasant]` via `Money.transfer_matrix`.
-    AsymmetricMultiplierZeroSum {
-        base_score: i64,
+#[serde(deny_unknown_fields)]
+pub struct OptionChoiceSpec {
+    pub scale_factor: i32,
+    #[serde(default)]
+    pub min_money: i64,
+    #[serde(default)]
+    pub expose_private_zone: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoopTerminationSpec {
+    FirstReachesThreshold {
+        non_pivot_threshold_reg: Option<u8>,
     },
-    /// Partnership finish-order settlement via `Money.transfer_matrix`.
-    PartnershipFinishOrder {
-        double_down_points: i64,
-        single_down_points: i64,
-        split_down_points: i64,
+    PartitionGroupAllFinished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScaleTriggerSpec {
+    PivotWonAndOthersZeroEmits { factor: i32 },
+    NonPivotWonAndPivotAtMostOneEmit { factor: i32 },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum LoopTransferSpec {
+    PivotAsymmetricZeroSum {
+        unit_stake: i64,
     },
-    /// Captured card points (`5/10/K`) differential settlement via `Money.transfer_matrix`.
-    CapturedPointDifferential {
+    PartitionFinishOrder {
+        both_top_stake: i64,
+        first_third_stake: i64,
+        first_last_stake: i64,
+    },
+    CapturedScoreDiff {
         stake_per_point: i64,
     },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct MultiplierOptionSpec {
-    pub multiplier: i32,
-    /// Minimum `Money` balance required to unlock this multiplier option (`Money.require`).
-    #[serde(default)]
-    pub min_money: i64,
-    /// If `true`, choosing this option exposes the actor's hand publicly (`ExposeZone`).
-    #[serde(default)]
-    pub expose_hand: bool,
+/// Citizen 5 (`Block`): Labeled Basic-Block node in the VM control-flow graph.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockSpec {
+    pub id: String,
+    pub kind: BlockKind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum PhaseSpec {
-    /// Tribute & Return-Tribute stage between last-round loser(s) and winner(s), with optional resist condition.
-    TributeExchange {
-        /// E.g. `Some((53, 2))` -> if loser (or losing team in double-down) holds 2 copies of card 53 (大王), tribute is resisted!
+pub enum BlockKind {
+    /// Zero-step conditional branch over `Zone` / `reg` predicates.
+    GuardJump {
+        cond: GuardCond,
         #[serde(default)]
-        resist_card_count: Option<(u8, u8)>,
-        /// Max `base_power` allowed when winner returns a card back to loser (e.g. `10` for `<= 10`).
-        return_max_base_power: i16,
+        set_pivot_on_true: Option<SeatRef>,
+        then_block: String,
+        else_block: String,
     },
 
-    /// Simultaneous blind `k`-card swap barrier (e.g. 川麻换三张 / 红心大战传三张).
-    SwapCardsBarrier {
-        card_count: u8,
+    /// Single-actor `Zone` card selection & transfer (`SeatPrivate[from] -> SeatPrivate[to]`).
+    SequentialTransferCard {
+        from_seat: SeatRef,
+        to_seat: SeatRef,
+        filter: CardSelectFilter,
+        visibility: VisibilityMode,
         #[serde(default)]
-        same_suit_only: bool,
-        /// `1` = pass to `(seat + 1) % N`, `2` = across, `0` = random offset `1..N`.
+        set_pivot_to: Option<SeatRef>,
+        next_block: String,
+    },
+
+    /// Simultaneous multi-seat blind `k`-card rotation (`SeatPrivate[s] -> SeatPrivate[(s + offset) % N]`).
+    SimultaneousRotateCards {
+        count: u8,
+        #[serde(default)]
+        same_group: bool,
         #[serde(default = "default_one_u8")]
-        pass_offset: u8,
+        offset: u8,
+        next_block: String,
     },
 
-    /// Dynamic role/bonus auction with optional redeal on all-pass and optional show-hand multiplier.
-    Auction1vRest {
-        max_bid: u8,
-        grab_multiplier: i32,
-        grab_handicap_reg: Option<(u8, i32)>,
-        reveal_bonus_public: bool,
-        /// If everyone passes auction and `redeal_count < redeal_on_all_pass_max`, automatically reshuffles & redeals!
+    /// Sequential competitive threshold auction assigning `PivotSeat` & transferring `Aux[0]`.
+    SequentialAuction {
+        max_level: u8,
+        #[serde(default = "default_i32_one")]
+        overbid_scale: i32,
+        #[serde(default)]
+        overbid_inc_reg: Option<(u8, i32)>,
+        #[serde(default = "default_true")]
+        expose_aux0_public: bool,
         #[serde(default)]
         redeal_on_all_pass_max: u8,
-        /// Optional show-hand multiplier option (`ExposeZone(Hand) + Money.scale_global`).
         #[serde(default)]
-        allow_show_hand_mult: Option<i32>,
+        expose_private_scale: Option<i32>,
+        #[serde(default)]
+        instant_max_if_card_count: Option<(u8, u8)>,
+        next_block: String,
     },
 
-    /// Simultaneous blind multiplier choice gated by `Money.require(min_money)`.
-    SimultaneousMultiplier {
-        #[serde(default)]
-        multipliers: Vec<i32>,
-        #[serde(default)]
-        options: Vec<MultiplierOptionSpec>,
+    /// Simultaneous discrete option barrier gated by `Money.require(min_money)`.
+    SimultaneousOptions {
+        options: Vec<OptionChoiceSpec>,
+        next_block: String,
     },
 
-    /// Shedding / climbing trick-play loop operating on `Zone`, `Pattern`, `Turn`, and `Money`.
-    ClimbingLoop {
+    /// Sequential subset-comparison & staging-clear loop terminating via `Money.transfer_matrix`.
+    SubsetCompareLoop {
         allow_pass: bool,
-        bomb_mult_min_tier: Option<u8>,
         #[serde(default)]
-        mult_cap: i32,
+        scale_min_tier: Option<u8>,
         #[serde(default)]
-        capture_trick_points: bool,
+        collect_staging_score: bool,
         #[serde(default)]
-        mult_triggers: Vec<MoneyMultTriggerSpec>,
-        termination: ClimbingTerminationSpec,
-        settlement: ClimbingSettlementSpec,
+        scale_triggers: Vec<ScaleTriggerSpec>,
+        termination: LoopTerminationSpec,
+        transfer: LoopTransferSpec,
     },
 
-    /// Draw-discard-claim loop with `PriorityClaimWindow`, instant `Money` gang transfers,
-    /// optional multi-winner bloody continuation (`max_winners`), and wall-exhaust tenpai settlement.
-    DrawDiscardClaimLoop {
-        sequence_suits_mask: u16,
-        allow_chi_next_only: bool,
-        allow_peng: bool,
-        allow_gang: bool,
-        self_draw_points: i64,
-        discard_win_points: i64,
-        gang_instant_points: i64,
-        #[serde(default = "default_one_u8")]
-        max_winners: u8,
+    /// Sequential `Source` draw + `PriorityInterrupt` claim/partition loop terminating via `Money.transfer_matrix`.
+    DrawInterruptLoop {
+        chain_groups_mask: u16,
+        chain_next_seat_only: bool,
+        allow_triplet_claim: bool,
+        allow_quad_claim: bool,
+        self_partition_stake: i64,
+        claim_partition_stake: i64,
         #[serde(default)]
-        wall_exhaust_tenpai_penalty: i64,
+        quad_instant_stake: i64,
+        #[serde(default = "default_one_u8")]
+        max_completions: u8,
+        #[serde(default)]
+        source_empty_ready_stake: i64,
     },
 }
 
-/// Strongly-typed Mid-Level IR instructions generated by LLVM-style Lowering Pass (`Pass 3`).
-/// Every instruction operates strictly on the 4 First-Class Objects: `Zone`, `Money`, `Pattern`, `Turn`.
+fn default_i32_one() -> i32 {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Flattened, target-independent Mid-Level IR instructions emitted by Pass 3 for inspection & analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IrOp {
-    MoneyInitAndAnte {
+    MoneyInit {
+        initial: i64,
         ante: i64,
-        to_pot: bool,
+        ante_to_pot: bool,
+        allow_negative: bool,
+        cap_win_by_own_money: bool,
+        max_payout: Option<i64>,
     },
-    ZoneDealAndSetup {
-        deal_per_seat: u8,
-        bonus_cards: u8,
-        dead_pool_cards: u8,
-        dead_wall_reserve: u8,
-        cluster_kappa: u8,
-        indicator_wild: IndicatorWildSpec,
-        first_seat_policy: FirstSeatPolicy,
+    ZoneDeal {
+        per_seat: u8,
+        aux0: u8,
+        aux1: u8,
+        source_tail_reserve: u8,
     },
-    TurnPhase {
-        phase_index: u8,
-        op_tag: &'static str,
+    BlockLabel {
+        pc: u8,
+        id: String,
     },
-    MoneyFinalSettleAndAwardPot,
+    BranchCond {
+        cond: String,
+        then_pc: u8,
+        else_pc: u8,
+    },
+    ZoneTransferStep {
+        mode: String,
+        next_pc: u8,
+    },
+    TurnOptionBarrier {
+        mode: String,
+        next_pc: u8,
+    },
+    SubsetLoopKernel {
+        allow_pass: bool,
+        patterns: usize,
+    },
+    InterruptLoopKernel {
+        max_completions: u8,
+        partitions: usize,
+    },
 }

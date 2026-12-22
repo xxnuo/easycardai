@@ -1,25 +1,25 @@
 //! First-Class `Pattern` Object:
-//! 1. `generate_climbing_actions` — forward legal move enumeration with dynamic `eff_power` & `wild_mask`
-//! 2. `parse_played_cards` — reverse physical-card-to-action parser & wildcard disambiguator (for live trackers)
-//! 3. `matches_any_partition_win` & `is_ready_hand` — O(1 us) winning hand & tenpai ready-hand solver
+//! 1. `generate_subset_actions` — forward legal subset enumeration with dynamic `eff_rank` & `wild_mask`
+//! 2. `parse_played_cards` — reverse physical-card-to-action parser & wildcard disambiguator
+//! 3. `matches_any_partition` & `is_ready_for_partition` — O(1 us) exact multiset partition solver
 
 use crate::compiler::CompiledRule;
 use crate::ir::*;
 use crate::simd_ops::mask_counts_ge;
-use crate::state::{ActionKind, MemPlaySlot, VmAction};
+use crate::state::{ActionOp, MemPlaySlot, VmAction};
 
 #[inline(always)]
-pub const fn encode_shape_sig(meld_id: u8, len: u8, count_per_step: u8, wing: WingSpec) -> u32 {
-    ((meld_id as u32) << 24)
+pub const fn encode_shape_sig(pat_id: u8, len: u8, tuple_size: u8, attach: AttachmentSpec) -> u32 {
+    ((pat_id as u32) << 24)
         | ((len as u32) << 16)
-        | ((count_per_step as u32) << 8)
-        | (wing as u32)
+        | ((tuple_size as u32) << 8)
+        | (attach as u32)
 }
 
-/// Forward enumerator: generates all legal `PlaySubset` (and optional `Pass`) actions from `hand_counts`
+/// Forward enumerator: generates all legal `EmitSubset` (and optional `Pass`) actions from `zone_counts`
 /// using the current state's dynamic `eff_of_type` and `wild_mask`.
 #[allow(clippy::too_many_arguments)]
-pub fn generate_climbing_actions(
+pub fn generate_subset_actions(
     rule: &CompiledRule,
     actor: u8,
     hand_counts: &[u8; MAX_TYPES],
@@ -37,13 +37,13 @@ pub fn generate_climbing_actions(
 
     if let Some(t) = target {
         if t.occupied && allow_pass {
-            out.push(VmAction::empty(ActionKind::Pass, actor));
+            out.push(VmAction::empty(ActionOp::Pass, actor));
         }
     }
     let active_target = target.filter(|t| t.occupied);
     let present_mask = mask_counts_ge(hand_counts, 1);
 
-    // Collect available wildcard types and total wildcard budget in hand.
+    // Collect available wildcard types and total wildcard budget.
     let mut wild_types = [(0u8, 0u8); 8];
     let mut num_wild_types = 0usize;
     let mut wild_total = 0u8;
@@ -59,7 +59,7 @@ pub fn generate_climbing_actions(
         wm &= wm - 1;
     }
 
-    // Distinct effective powers sorted ascending
+    // Distinct effective ranks sorted ascending
     let mut power_levels = [0i16; 32];
     let mut num_powers = 0usize;
     for &ep in &eff_of_type[..rule.num_types] {
@@ -103,21 +103,21 @@ pub fn generate_climbing_actions(
         pm &= pm - 1;
     }
 
-    for meld in &rule.spec.subset_melds {
+    for meld in &rule.spec.subset_patterns {
         match &meld.kind {
-            SubsetMeldKind::ExactTypeCounts { required } => {
+            SubsetPatternKind::ExactMultiset { required } => {
                 if let Some(t) = active_target {
                     if meld.tier < t.tier || (meld.tier == t.tier && (i16::MAX <= t.primary_key)) {
                         continue;
                     }
                 }
                 let mut ok = true;
-                let mut act = VmAction::empty(ActionKind::PlaySubset, actor);
+                let mut act = VmAction::empty(ActionOp::EmitSubset, actor);
                 act.macro_bucket = meld.macro_bucket;
                 act.declared_tier = meld.tier;
                 act.declared_key = i16::MAX;
                 act.declared_shape =
-                    encode_shape_sig(meld.id, 1, required.len() as u8, WingSpec::None);
+                    encode_shape_sig(meld.id, 1, required.len() as u8, AttachmentSpec::None);
                 for &(tid, req_c) in required {
                     if hand_counts[tid as usize] < req_c {
                         ok = false;
@@ -130,18 +130,18 @@ pub fn generate_climbing_actions(
                 }
             }
 
-            SubsetMeldKind::ScaledMultiplicityBomb {
-                min_count,
-                max_count,
-                max_power_allowed,
+            SubsetPatternKind::UniformTupleScale {
+                min_len,
+                max_len,
+                max_rank,
                 tier_base,
                 tier_step,
                 allow_wild,
-                wild_tier_penalty,
+                wild_tier_offset,
             } => {
                 for p_idx in 0..num_powers {
                     let ep = power_levels[p_idx];
-                    if ep > *max_power_allowed {
+                    if ep > *max_rank {
                         continue;
                     }
                     let nw = nonwild_by_p[p_idx];
@@ -154,11 +154,11 @@ pub fn generate_climbing_actions(
                     } else {
                         all_by_p[p_idx]
                     };
-                    let hi = max_here.min(*max_count);
-                    if hi < *min_count {
+                    let hi = max_here.min(*max_len);
+                    if hi < *min_len {
                         continue;
                     }
-                    for cnt in *min_count..=hi {
+                    for cnt in *min_len..=hi {
                         let used_wild = if *allow_wild && cnt > nw {
                             let wild_at_this_p = all_by_p[p_idx].saturating_sub(nw);
                             let external_wild_avail = wild_total.saturating_sub(wild_at_this_p);
@@ -175,13 +175,13 @@ pub fn generate_climbing_actions(
                         };
 
                         let raw_tier =
-                            tier_base.saturating_add((cnt - *min_count).saturating_mul(*tier_step));
+                            tier_base.saturating_add((cnt - *min_len).saturating_mul(*tier_step));
                         let eff_tier = if used_wild > 0 {
-                            raw_tier.saturating_sub(*wild_tier_penalty).max(1)
+                            raw_tier.saturating_sub(*wild_tier_offset).max(1)
                         } else {
                             raw_tier
                         };
-                        let shape_sig = encode_shape_sig(meld.id, 1, cnt, WingSpec::None);
+                        let shape_sig = encode_shape_sig(meld.id, 1, cnt, AttachmentSpec::None);
 
                         if let Some(t) = active_target {
                             if eff_tier < t.tier || (eff_tier == t.tier && ep <= t.primary_key) {
@@ -189,7 +189,7 @@ pub fn generate_climbing_actions(
                             }
                         }
 
-                        let mut act = VmAction::empty(ActionKind::PlaySubset, actor);
+                        let mut act = VmAction::empty(ActionOp::EmitSubset, actor);
                         act.macro_bucket = meld.macro_bucket;
                         act.declared_tier = eff_tier;
                         act.declared_key = ep;
@@ -226,27 +226,27 @@ pub fn generate_climbing_actions(
                 }
             }
 
-            SubsetMeldKind::Run {
+            SubsetPatternKind::AdjacencyChain {
                 len_min,
                 len_max,
-                count_per_step,
+                tuple_size,
                 step_delta,
-                use_seq_coords,
-                max_power_allowed,
-                same_suit,
+                use_coords,
+                max_rank,
+                same_group,
                 allow_wild,
-                pure_no_wild_only,
-                wing,
+                pure_only,
+                attach,
             } => {
                 if let Some(t) = active_target {
                     if meld.tier < t.tier {
                         continue;
                     }
                 }
-                let can_use_wild = *allow_wild && !*pure_no_wild_only && wild_total > 0;
+                let can_use_wild = *allow_wild && !*pure_only && wild_total > 0;
 
                 if *step_delta == 0 {
-                    let shape_sig = encode_shape_sig(meld.id, 1, *count_per_step, *wing);
+                    let shape_sig = encode_shape_sig(meld.id, 1, *tuple_size, *attach);
                     if let Some(t) = active_target {
                         if meld.tier == t.tier && t.tier == 0 && t.shape_sig != shape_sig {
                             continue;
@@ -255,7 +255,7 @@ pub fn generate_climbing_actions(
 
                     for p_idx in 0..num_powers {
                         let ep = power_levels[p_idx];
-                        if ep > *max_power_allowed {
+                        if ep > *max_rank {
                             continue;
                         }
                         if let Some(t) = active_target {
@@ -270,22 +270,22 @@ pub fn generate_climbing_actions(
                         } else {
                             0
                         };
-                        let avail = if *pure_no_wild_only {
+                        let avail = if *pure_only {
                             nonwild_by_p[p_idx]
                         } else {
                             all_by_p[p_idx].saturating_add(ext_wild)
                         };
-                        if avail < *count_per_step {
+                        if avail < *tuple_size {
                             continue;
                         }
 
-                        let mut base_act = VmAction::empty(ActionKind::PlaySubset, actor);
+                        let mut base_act = VmAction::empty(ActionOp::EmitSubset, actor);
                         base_act.macro_bucket = meld.macro_bucket;
                         base_act.declared_tier = meld.tier;
                         base_act.declared_key = ep;
                         base_act.declared_shape = shape_sig;
 
-                        let mut need = *count_per_step;
+                        let mut need = *tuple_size;
                         for k in 0..(p_types_nonwild_len[p_idx] as usize) {
                             if need == 0 {
                                 break;
@@ -295,7 +295,7 @@ pub fn generate_climbing_actions(
                             base_act.push_card(tid, take);
                             need -= take;
                         }
-                        if !*pure_no_wild_only && need > 0 {
+                        if !*pure_only && need > 0 {
                             for k in 0..(p_types_all_len[p_idx] as usize) {
                                 if need == 0 {
                                     break;
@@ -321,13 +321,13 @@ pub fn generate_climbing_actions(
                                 need -= take;
                             }
                         }
-                        if base_act.total_cards != *count_per_step {
+                        if base_act.total_cards != *tuple_size {
                             continue;
                         }
 
-                        attach_wings_and_emit(
+                        attach_secondary_and_emit(
                             base_act,
-                            *wing,
+                            *attach,
                             1,
                             hand_counts,
                             hand_total,
@@ -337,23 +337,23 @@ pub fn generate_climbing_actions(
                             out,
                         );
                     }
-                } else if *use_seq_coords {
-                    let num_suit_views = if *same_suit {
-                        rule.distinct_suits.len()
+                } else if *use_coords {
+                    let num_group_views = if *same_group {
+                        rule.distinct_groups.len()
                     } else {
                         1
                     };
 
-                    for s_view in 0..num_suit_views {
-                        let coord_table = if *same_suit {
-                            &rule.suit_seq_mask[s_view]
+                    for g_view in 0..num_group_views {
+                        let coord_table = if *same_group {
+                            &rule.group_coord_mask[g_view]
                         } else {
-                            &rule.any_seq_mask
+                            &rule.any_coord_mask
                         };
 
                         for len in *len_min..=*len_max {
                             let shape_sig =
-                                encode_shape_sig(meld.id, len, *count_per_step, *wing);
+                                encode_shape_sig(meld.id, len, *tuple_size, *attach);
                             if let Some(t) = active_target {
                                 if meld.tier == t.tier && t.tier == 0 && t.shape_sig != shape_sig {
                                     continue;
@@ -363,7 +363,7 @@ pub fn generate_climbing_actions(
                             let max_start = 15usize.saturating_sub(len as usize);
                             for start_c in 1..=max_start {
                                 let end_c = (start_c + len as usize - 1) as i16;
-                                if end_c > *max_power_allowed {
+                                if end_c > *max_rank {
                                     continue;
                                 }
                                 if let Some(t) = active_target {
@@ -375,7 +375,7 @@ pub fn generate_climbing_actions(
                                 let mut used_counts = [0u8; MAX_TYPES];
                                 let mut deficit = 0u8;
                                 let mut possible = true;
-                                let mut base_act = VmAction::empty(ActionKind::PlaySubset, actor);
+                                let mut base_act = VmAction::empty(ActionOp::EmitSubset, actor);
                                 base_act.macro_bucket = meld.macro_bucket;
                                 base_act.declared_tier = meld.tier;
                                 base_act.declared_key = end_c;
@@ -384,7 +384,7 @@ pub fn generate_climbing_actions(
                                 for sc in start_c..(start_c + len as usize) {
                                     let mut cand_mask =
                                         coord_table[sc] & present_mask & !wild_mask;
-                                    let mut need = *count_per_step;
+                                    let mut need = *tuple_size;
                                     while cand_mask != 0 && need > 0 {
                                         let tid = cand_mask.trailing_zeros() as usize;
                                         let rem = hand_counts[tid].saturating_sub(used_counts[tid]);
@@ -396,7 +396,7 @@ pub fn generate_climbing_actions(
                                         }
                                         cand_mask &= cand_mask - 1;
                                     }
-                                    if need > 0 && !*pure_no_wild_only {
+                                    if need > 0 && !*pure_only {
                                         let mut in_wild =
                                             coord_table[sc] & present_mask & wild_mask;
                                         while in_wild != 0 && need > 0 {
@@ -443,9 +443,9 @@ pub fn generate_climbing_actions(
                                     }
                                 }
 
-                                attach_wings_and_emit(
+                                attach_secondary_and_emit(
                                     base_act,
-                                    *wing,
+                                    *attach,
                                     len,
                                     hand_counts,
                                     hand_total,
@@ -459,7 +459,7 @@ pub fn generate_climbing_actions(
                     }
                 } else {
                     for len in *len_min..=*len_max {
-                        let shape_sig = encode_shape_sig(meld.id, len, *count_per_step, *wing);
+                        let shape_sig = encode_shape_sig(meld.id, len, *tuple_size, *attach);
                         if let Some(t) = active_target {
                             if meld.tier == t.tier && t.tier == 0 && t.shape_sig != shape_sig {
                                 continue;
@@ -468,9 +468,9 @@ pub fn generate_climbing_actions(
                         if num_powers == 0 {
                             continue;
                         }
-                        let min_ep = rule.distinct_base_powers[0];
-                        let max_ep = (*max_power_allowed)
-                            .min(*rule.distinct_base_powers.last().unwrap_or(&0));
+                        let min_ep = rule.distinct_ranks[0];
+                        let max_ep =
+                            (*max_rank).min(*rule.distinct_ranks.last().unwrap_or(&0));
                         let max_start = max_ep - (len as i16 - 1);
                         if max_start < min_ep {
                             continue;
@@ -487,14 +487,14 @@ pub fn generate_climbing_actions(
                             let mut used_counts = [0u8; MAX_TYPES];
                             let mut deficit = 0u8;
                             let mut possible = true;
-                            let mut base_act = VmAction::empty(ActionKind::PlaySubset, actor);
+                            let mut base_act = VmAction::empty(ActionOp::EmitSubset, actor);
                             base_act.macro_bucket = meld.macro_bucket;
                             base_act.declared_tier = meld.tier;
                             base_act.declared_key = end_ep;
                             base_act.declared_shape = shape_sig;
 
                             for ep in start_ep..=end_ep {
-                                let mut need = *count_per_step;
+                                let mut need = *tuple_size;
                                 if let Ok(p_idx) = power_levels[..num_powers].binary_search(&ep) {
                                     for k in 0..(p_types_nonwild_len[p_idx] as usize) {
                                         if need == 0 {
@@ -538,9 +538,9 @@ pub fn generate_climbing_actions(
                                 }
                             }
 
-                            attach_wings_and_emit(
+                            attach_secondary_and_emit(
                                 base_act,
-                                *wing,
+                                *attach,
                                 len,
                                 hand_counts,
                                 hand_total,
@@ -558,9 +558,9 @@ pub fn generate_climbing_actions(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn attach_wings_and_emit(
+fn attach_secondary_and_emit(
     base_act: VmAction,
-    wing: WingSpec,
+    attach: AttachmentSpec,
     group_len: u8,
     hand_counts: &[u8; MAX_TYPES],
     hand_total: u16,
@@ -569,17 +569,17 @@ fn attach_wings_and_emit(
     wild_mask_for_wings: u128,
     out: &mut Vec<VmAction>,
 ) {
-    if wing == WingSpec::None {
+    if attach == AttachmentSpec::None {
         out.push(base_act);
         return;
     }
 
-    let (wing_slots, wing_mult) = match wing {
-        WingSpec::None => return,
-        WingSpec::SinglePerGroup => (group_len as usize, 1u8),
-        WingSpec::TwoSinglesForOneGroup => (2usize, 1u8),
-        WingSpec::PairPerGroup => (group_len as usize, 2u8),
-        WingSpec::TwoPairsForOneGroup => (2usize, 2u8),
+    let (wing_slots, wing_mult) = match attach {
+        AttachmentSpec::None => return,
+        AttachmentSpec::SinglePerStep => (group_len as usize, 1u8),
+        AttachmentSpec::TwoSinglesTotal => (2usize, 1u8),
+        AttachmentSpec::PairPerStep => (group_len as usize, 2u8),
+        AttachmentSpec::TwoPairsTotal => (2usize, 2u8),
     };
 
     let needed_wing_cards = (wing_slots as u16) * (wing_mult as u16);
@@ -747,7 +747,7 @@ pub fn parse_played_cards(
     }
 
     let mut raw = Vec::with_capacity(16);
-    generate_climbing_actions(
+    generate_subset_actions(
         rule,
         actor,
         &exact_hand,
@@ -762,7 +762,7 @@ pub fn parse_played_cards(
     let mut matches: Vec<VmAction> = raw
         .into_iter()
         .filter(|a| {
-            if a.kind != ActionKind::PlaySubset || (a.total_cards as u16) != total {
+            if a.op != ActionOp::EmitSubset || (a.total_cards as u16) != total {
                 return false;
             }
             let mut check = [0u8; MAX_TYPES];
@@ -788,25 +788,25 @@ pub fn parse_played_cards(
     matches
 }
 
-/// Checks whether `hand_counts` (+ optional `extra_tile`) satisfies ANY `PartitionWinSpec` under `wild_mask`.
-pub fn matches_any_partition_win(
+/// Checks whether `hand_counts` (+ optional `extra_card`) satisfies ANY `PartitionPatternSpec` under `wild_mask`.
+pub fn matches_any_partition(
     rule: &CompiledRule,
     hand_counts: &[u8; MAX_TYPES],
-    extra_tile: Option<u8>,
+    extra_card: Option<u8>,
     wild_mask: u128,
 ) -> bool {
-    if rule.spec.partition_wins.is_empty() {
+    if rule.spec.partition_patterns.is_empty() {
         return false;
     }
 
     let mut counts = *hand_counts;
-    if let Some(et) = extra_tile {
+    if let Some(et) = extra_card {
         counts[et as usize] += 1;
     }
 
-    let mut total_tiles = 0u16;
+    let mut total_cards = 0u16;
     for &c in &counts[..rule.num_types] {
-        total_tiles += c as u16;
+        total_cards += c as u16;
     }
 
     let mut wild_budget = 0u8;
@@ -823,20 +823,20 @@ pub fn matches_any_partition_win(
         }
     }
 
-    for pw in &rule.spec.partition_wins {
+    for pw in &rule.spec.partition_patterns {
         match pw {
-            PartitionWinSpec::ExactPairs {
-                total_pairs,
-                allow_four_as_two_pairs,
+            PartitionPatternSpec::UniformPairs {
+                pair_count,
+                allow_quad_as_two,
                 ..
             } => {
-                if total_tiles != (*total_pairs as u16) * 2 {
+                if total_cards != (*pair_count as u16) * 2 {
                     continue;
                 }
                 let mut odd_deficit = 0u8;
                 let mut valid = true;
                 for &c in &nonwild[..rule.num_types] {
-                    if !*allow_four_as_two_pairs && c > 2 {
+                    if !*allow_quad_as_two && c > 2 {
                         valid = false;
                         break;
                     }
@@ -847,13 +847,13 @@ pub fn matches_any_partition_win(
                 }
             }
 
-            PartitionWinSpec::UniqueSetPlusOneDup { required_types, .. } => {
-                let req_total = (required_types.len() + 1) as u16;
-                if total_tiles != req_total {
+            PartitionPatternSpec::CoverSetPlusOneDup { required_ids, .. } => {
+                let req_total = (required_ids.len() + 1) as u16;
+                if total_cards != req_total {
                     continue;
                 }
                 let mut req_mask = 0u128;
-                for &rt in required_types {
+                for &rt in required_ids {
                     req_mask |= 1u128 << rt;
                 }
                 let mut has_foreign = false;
@@ -868,7 +868,7 @@ pub fn matches_any_partition_win(
                 }
                 let mut missing = 0u8;
                 let mut has_dup = false;
-                for &rt in required_types {
+                for &rt in required_ids {
                     let c = nonwild[rt as usize];
                     if c == 0 {
                         missing += 1;
@@ -889,24 +889,24 @@ pub fn matches_any_partition_win(
                 }
             }
 
-            PartitionWinSpec::StandardMeldsAndPair {
-                sequence_suits_mask,
+            PartitionPatternSpec::ChainTuplePlusPair {
+                chain_groups_mask,
                 allow_triplets,
                 ..
             } => {
-                if total_tiles < 2 || (total_tiles - 2) % 3 != 0 {
+                if total_cards < 2 || (total_cards - 2) % 3 != 0 {
                     continue;
                 }
                 for tid in 0..rule.num_types {
                     if nonwild[tid] >= 2 {
                         let mut rem = nonwild;
                         rem[tid] -= 2;
-                        if can_partition_melds(
+                        if can_partition_tuples(
                             rule,
                             &mut rem,
                             wild_budget,
                             0,
-                            *sequence_suits_mask,
+                            *chain_groups_mask,
                             *allow_triplets,
                         ) {
                             return true;
@@ -914,12 +914,12 @@ pub fn matches_any_partition_win(
                     } else if nonwild[tid] == 1 && wild_budget >= 1 {
                         let mut rem = nonwild;
                         rem[tid] -= 1;
-                        if can_partition_melds(
+                        if can_partition_tuples(
                             rule,
                             &mut rem,
                             wild_budget - 1,
                             0,
-                            *sequence_suits_mask,
+                            *chain_groups_mask,
                             *allow_triplets,
                         ) {
                             return true;
@@ -928,12 +928,12 @@ pub fn matches_any_partition_win(
                 }
                 if wild_budget >= 2 {
                     let mut rem = nonwild;
-                    if can_partition_melds(
+                    if can_partition_tuples(
                         rule,
                         &mut rem,
                         wild_budget - 2,
                         0,
-                        *sequence_suits_mask,
+                        *chain_groups_mask,
                         *allow_triplets,
                     ) {
                         return true;
@@ -946,26 +946,26 @@ pub fn matches_any_partition_win(
     false
 }
 
-/// Checks whether a waiting hand (`hand_counts`, e.g. 13/10/7/4/1 tiles) is Tenpai (ready to win on at least 1 tile).
-pub fn is_ready_hand(
+/// Checks whether a waiting multiset `hand_counts` is 1 card away from satisfying ANY `PartitionPatternSpec`.
+pub fn is_ready_for_partition(
     rule: &CompiledRule,
     hand_counts: &[u8; MAX_TYPES],
     wild_mask: u128,
 ) -> bool {
     for tid in 0..(rule.num_types as u8) {
-        if matches_any_partition_win(rule, hand_counts, Some(tid), wild_mask) {
+        if matches_any_partition(rule, hand_counts, Some(tid), wild_mask) {
             return true;
         }
     }
     false
 }
 
-fn can_partition_melds(
+fn can_partition_tuples(
     rule: &CompiledRule,
     rem: &mut [u8; MAX_TYPES],
     wild_left: u8,
     start_idx: usize,
-    sequence_suits_mask: u16,
+    chain_groups_mask: u16,
     allow_triplets: bool,
 ) -> bool {
     let mut i = start_idx;
@@ -981,12 +981,12 @@ fn can_partition_melds(
         let need_w = 3 - take;
         if need_w <= wild_left {
             rem[i] -= take;
-            if can_partition_melds(
+            if can_partition_tuples(
                 rule,
                 rem,
                 wild_left - need_w,
                 i,
-                sequence_suits_mask,
+                chain_groups_mask,
                 allow_triplets,
             ) {
                 rem[i] += take;
@@ -996,19 +996,19 @@ fn can_partition_melds(
         }
     }
 
-    let card_i = &rule.spec.deck[i];
-    if card_i.suit >= 0
-        && (card_i.suit as u16) < 16
-        && (sequence_suits_mask & (1u16 << card_i.suit)) != 0
+    let card_i = &rule.spec.cards[i];
+    if card_i.group >= 0
+        && (card_i.group as u16) < 16
+        && (chain_groups_mask & (1u16 << card_i.group)) != 0
     {
-        let sc = card_i.seq_coords[0];
+        let sc = card_i.coords[0];
         if sc >= 1 {
-            if let Ok(s_idx) = rule.distinct_suits.binary_search(&card_i.suit) {
-                let s_map = &rule.suit_seq_mask[s_idx];
+            if let Ok(g_idx) = rule.distinct_groups.binary_search(&card_i.group) {
+                let g_map = &rule.group_coord_mask[g_idx];
 
                 if (sc as usize + 2) < 32 {
-                    let m1 = s_map[sc as usize + 1];
-                    let m2 = s_map[sc as usize + 2];
+                    let m1 = g_map[sc as usize + 1];
+                    let m2 = g_map[sc as usize + 2];
                     if m1 != 0 && m2 != 0 {
                         let t1 = m1.trailing_zeros() as usize;
                         let t2 = m2.trailing_zeros() as usize;
@@ -1019,12 +1019,12 @@ fn can_partition_melds(
                             rem[i] -= 1;
                             rem[t1] -= take1;
                             rem[t2] -= take2;
-                            if can_partition_melds(
+                            if can_partition_tuples(
                                 rule,
                                 rem,
                                 wild_left - need_w,
                                 i,
-                                sequence_suits_mask,
+                                chain_groups_mask,
                                 allow_triplets,
                             ) {
                                 rem[i] += 1;
@@ -1040,19 +1040,19 @@ fn can_partition_melds(
                 }
 
                 if wild_left >= 1 && sc >= 2 && (sc as usize + 1) < 32 {
-                    let m0 = s_map[sc as usize - 1];
-                    let m1 = s_map[sc as usize + 1];
+                    let m0 = g_map[sc as usize - 1];
+                    let m1 = g_map[sc as usize + 1];
                     if m0 != 0 && m1 != 0 {
                         let t1 = m1.trailing_zeros() as usize;
                         if rem[t1] >= 1 {
                             rem[i] -= 1;
                             rem[t1] -= 1;
-                            if can_partition_melds(
+                            if can_partition_tuples(
                                 rule,
                                 rem,
                                 wild_left - 1,
                                 i,
-                                sequence_suits_mask,
+                                chain_groups_mask,
                                 allow_triplets,
                             ) {
                                 rem[i] += 1;

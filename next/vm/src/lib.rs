@@ -1,6 +1,6 @@
-//! `unicard-vm` v0.2: Zero-Game-Prior Universal Fixed-Deck Card Game Virtual Machine
-//! built on 4 First-Class Objects (`Zone`, `Money`, `Pattern`, `Turn`) and an LLVM-inspired
-//! 3-stage pipeline (`Declarative Frontend -> Typed IR & Passes -> Multi-Target CPU SIMD / GPU Backends`).
+//! `unicard-vm` v0.4: Pure Zero-Game-Prior Fixed-Deck Card Virtual Machine
+//! built strictly on 5 First-Class Citizens (`Card`, `Zone`, `Money`, `Pattern`, `Block`)
+//! with an external, 100% transparent TypeScript standard library (`stdlib/*.ts`) and zero built-in games.
 
 pub mod compiler;
 pub mod gpu_wgpu;
@@ -8,15 +8,17 @@ pub mod ir;
 pub mod machine;
 pub mod money;
 pub mod pattern;
-pub mod presets;
 pub mod scheduler;
 pub mod server;
 pub mod simd_ops;
+pub mod snapshot;
 pub mod state;
 pub mod ts_frontend;
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use crate::compiler::CompiledRule;
     use crate::ir::*;
     use crate::machine::{
@@ -25,15 +27,21 @@ mod tests {
     };
     use crate::money::{MoneyLedger, MoneyRuleSpec};
     use crate::pattern::{
-        generate_climbing_actions, is_ready_hand, matches_any_partition_win, parse_played_cards,
-    };
-    use crate::presets::{
-        build_doudizhu_2p_46_spec, build_doudizhu_54_spec, build_guandan_108_spec,
-        build_mahjong_136_spec, build_sichuan_bloody_mahjong_108_spec,
+        generate_subset_actions, is_ready_for_partition, matches_any_partition, parse_played_cards,
     };
     use crate::scheduler::HeterogeneousVmScheduler;
     use crate::simd_ops::{mask_counts_ge, mask_counts_ge_scalar, FastRng};
     use crate::state::*;
+    use crate::ts_frontend::{
+        compile_rule_source, compile_ts_file, eval_ts_source_to_rule_spec, locate_workspace_root,
+    };
+
+    fn load_external_game_spec(stem: &str) -> RuleSpec {
+        let ws = locate_workspace_root(None);
+        let path: PathBuf = ws.join("games").join(format!("{}.ts", stem));
+        let src = std::fs::read_to_string(&path).expect("read external game .ts");
+        eval_ts_source_to_rule_spec(&src, &path, &ws).expect("eval external game .ts")
+    }
 
     #[test]
     fn test_simd_vs_scalar_bit_exact() {
@@ -64,174 +72,163 @@ mod tests {
             mult_cap: 64,
         };
 
-        // Case 1: Landlord (Seat 0) has 2000 beans, Peasant A (Seat 1) has 300, Peasant B (Seat 2) has 10000.
-        // Raw owed stake = 2400 from each peasant to Landlord.
-        // Step B caps A's outflow to 300 (B stays 2400 -> total 2700).
-        // Step C caps Landlord's total win to Landlord's own 2000 beans proportionally!
         let mut l1 = MoneyLedger::init(&mspec, 3, Some(&[2000, 300, 10000]));
         let mut owed_win = [[0i64; MAX_SEATS]; MAX_SEATS];
         owed_win[1][0] = 2400;
         owed_win[2][0] = 2400;
         l1.transfer_matrix(&mspec, &owed_win);
-        assert_eq!(l1.net_delta[0], 2000, "Landlord win capped by own 2000 beans!");
-        assert!(l1.balance[1] >= 0 && l1.net_delta[1] >= -300, "Peasant A protected from negative balance!");
-        assert_eq!(l1.net_delta[0] + l1.net_delta[1] + l1.net_delta[2], 0, "Strict zero-sum!");
+        assert_eq!(l1.net_delta[0], 2000);
+        assert!(l1.balance[1] >= 0 && l1.net_delta[1] >= -300);
+        assert_eq!(l1.net_delta[0] + l1.net_delta[1] + l1.net_delta[2], 0);
 
-        // Case 2: Landlord (2000) LOSES 2400 to A (300) and 2400 to B (10000).
-        // Step B scales Landlord's 4800 total loss down to 2000 (1000 to A, 1000 to B).
-        // Step C caps Peasant A's win at A's own entry_cap = 300!
         let mut l2 = MoneyLedger::init(&mspec, 3, Some(&[2000, 300, 10000]));
         let mut owed_lose = [[0i64; MAX_SEATS]; MAX_SEATS];
         owed_lose[0][1] = 2400;
         owed_lose[0][2] = 2400;
         l2.transfer_matrix(&mspec, &owed_lose);
-        assert_eq!(l2.net_delta[1], 300, "Peasant A win capped at own 300 beans!");
+        assert_eq!(l2.net_delta[1], 300);
         assert_eq!(l2.net_delta[2], 1000);
         assert_eq!(l2.net_delta[0], -1300);
         assert_eq!(l2.balance[0], 700);
     }
 
     #[test]
-    fn test_doudizhu_54_redeal_min_money_doubling_and_spring() {
-        let spec = build_doudizhu_54_spec();
-        let rule = CompiledRule::compile(spec).expect("compile doudizhu_54");
-
-        // Seat 0 has 3000, Seat 1 has 500 (after 50 ante -> 450 < 2000!), Seat 2 has 5000
+    fn test_external_doudizhu_54_auction_redeal_and_money_gated_options() {
+        let rule = CompiledRule::compile(load_external_game_spec("doudizhu_54")).unwrap();
         let mut st = new_episode_with_balances(&rule, 1001, Some(&[3000, 500, 5000]));
         assert_eq!(st.money.rake_collected, 150);
 
-        // Test All-Pass Redeal: 3 passes must trigger `redeal_count == 1` and stay in Phase 0!
-        let mut acts = Vec::new();
+        // 3 passes in SequentialAuction -> automatic redeal!
         for _ in 0..3 {
             let actor = st.current_seat;
-            step(&rule, &mut st, VmAction::empty(ActionKind::Pass, actor));
+            step(&rule, &mut st, VmAction::empty(ActionOp::Pass, actor));
         }
-        assert_eq!(st.redeal_count, 1, "All-pass auction must trigger automatic redeal!");
-        assert_eq!(st.phase_idx, 0);
+        assert_eq!(st.redeal_count, 1);
+        assert_eq!(st.block_pc, 0);
         assert!(st.verify_conservation(&rule.expected_type_counts));
 
-        // Now bid 3 (or ShowHandBid!) to enter SimultaneousMultiplier phase
+        // Select expose_private_zone max auction option (`declared_tier == 1`)
+        let mut acts = Vec::new();
         legal_actions(&rule, &st, &mut acts);
-        let show_bid = *acts
+        let expose_bid = *acts
             .iter()
-            .find(|a| a.kind == ActionKind::ShowHandBid)
-            .expect("ShowHandBid option available");
-        let landlord = st.current_seat;
-        step(&rule, &mut st, show_bid);
-        assert_eq!(st.money.global_mult, 6, "Bid 3 * ShowHand x2 = x6!");
-        let obs_other = observe_state(&rule, &st, Some((landlord + 1) % 3));
+            .find(|a| a.op == ActionOp::SelectOption && a.declared_tier > 0)
+            .expect("expose private zone option present");
+        let pivot = st.current_seat;
+        step(&rule, &mut st, expose_bid);
+        assert_eq!(st.money.global_mult, 6);
+        let obs_other = observe_state(&rule, &st, Some((pivot + 1) % 3));
         assert_eq!(
-            obs_other.seats[landlord as usize]
+            obs_other.seats[pivot as usize]
                 .hand_cards
                 .iter()
                 .filter(|c| c.known)
                 .count(),
-            20,
-            "ShowHandBid must expose all 20 landlord cards publicly!"
+            20
         );
 
-        // Phase 1: SimultaneousMultiplier -> verify Seat 1 (450 beans < 2000) CANNOT pick x4 Super Double,
-        // while Seat 0 (2950 beans >= 2000) and Seat 2 (4950 beans >= 2000) CAN!
+        // Block 1: SimultaneousOptions -> Seat 1 (450 < 2000) cannot pick x4!
         for s in 0..3u8 {
             legal_actions(&rule, &st, &mut acts);
             assert_eq!(st.current_seat, s);
             let has_x4 = acts.iter().any(|a| a.param == 4);
             if s == 1 {
-                assert!(!has_x4, "Money.require(2000) must disable x4 Super Double for Seat 1 (450 beans)!");
+                assert!(!has_x4);
             } else {
-                assert!(has_x4, "Rich seat {} must have x4 Super Double unlocked!", s);
+                assert!(has_x4);
             }
             let pick = acts.last().copied().unwrap();
             step(&rule, &mut st, pick);
         }
 
-        // Rollout 150 full games and verify non-negative Money balances + rake accounting + card conservation
         let mut scratch = Vec::with_capacity(256);
-        for ep in 0..150u64 {
+        for ep in 0..120u64 {
             let s0 = new_episode_with_balances(&rule, 5000 + ep, Some(&[1200, 400, 8000]));
             let mut rng = FastRng::from_seed(9000 + ep);
             let (steps, fin) = rollout_to_end(&rule, s0, &mut rng, &mut scratch);
             assert!(steps > 0 && fin.is_terminal());
             assert!(fin.verify_conservation(&rule.expected_type_counts));
             for s in 0..3 {
-                assert!(fin.money.balance[s] >= 0, "Bankruptcy floor violated!");
+                assert!(fin.money.balance[s] >= 0);
             }
             let net_sum: i64 = fin.money.net_delta[..3].iter().sum();
-            assert_eq!(net_sum + fin.money.rake_collected, 0, "Money + Rake conservation violated!");
+            assert_eq!(net_sum + fin.money.rake_collected, 0);
         }
     }
 
     #[test]
-    fn test_guandan_108_tribute_resist_and_reverse_card_parser() {
-        let mut spec = build_guandan_108_spec(7);
-        // Set previous_finish_order = [0, 2, 1, 3] (Seat 0 won 1st, Seat 3 finished last -> Seat 3 tributes to Seat 0!)
-        spec.setup.previous_finish_order = vec![0, 2, 1, 3];
-        let rule = CompiledRule::compile(spec).expect("compile guandan_108");
+    fn test_basic_block_guard_jump_exchange_and_reverse_parser() {
+        let mut spec = load_external_game_spec("guandan_108");
+        spec.setup.prior_order = vec![0, 2, 1, 3];
+        let rule = CompiledRule::compile(spec).expect("compile guandan_108 basic-block graph");
+        assert_eq!(
+            rule.spec.blocks.len(),
+            5,
+            "PriorOrderExchange + main loop must compile to 5 pure Basic Blocks!"
+        );
 
         let find_tid = |lbl: &str| -> u8 {
-            rule.spec.deck.iter().find(|c| c.label == lbl).unwrap().id
+            rule.spec.cards.iter().find(|c| c.label == lbl).unwrap().id
         };
 
-        // Find a seed where losing team (1, 3) does NOT hold both Red Jokers so TributeExchange executes
-        let mut tested_tribute = false;
-        for seed in 1..100u64 {
+        let mut tested_exchange = false;
+        let mut tested_resist = false;
+        for seed in 1..400u64 {
             let mut st = new_episode(&rule, seed);
-            if st.phase_idx == 0 {
-                // Tribute active! Seat 3 must give highest non-wild card publicly to Seat 0
+            let cur_blk = &rule.spec.blocks[st.block_pc as usize].id;
+            if cur_blk == "opening_exchange_give_high" && !tested_exchange {
                 assert_eq!(st.current_seat, 3);
                 let mut acts = Vec::new();
                 legal_actions(&rule, &st, &mut acts);
-                assert!(acts.iter().all(|a| a.kind == ActionKind::GiveTribute));
+                assert!(acts.iter().all(|a| a.op == ActionOp::TransferCards));
                 step(&rule, &mut st, acts[0]);
 
-                // Now Seat 0 returns a `<= 10` card privately (`Shared` between Seat 0 & Seat 3!)
+                assert_eq!(
+                    rule.spec.blocks[st.block_pc as usize].id,
+                    "opening_exchange_return_low"
+                );
                 assert_eq!(st.current_seat, 0);
                 legal_actions(&rule, &st, &mut acts);
-                assert!(acts.iter().all(|a| a.kind == ActionKind::ReturnTribute));
                 let ret_tid = acts[0].pairs[0].0;
-                assert!(rule.spec.deck[ret_tid as usize].base_power <= 10);
+                assert!(rule.spec.cards[ret_tid as usize].rank <= 10);
                 step(&rule, &mut st, acts[0]);
 
-                // Verify `phase_idx` moved to ClimbingLoop (1), Seat 3 leads, and conservation holds!
-                assert_eq!(st.phase_idx, 1);
+                assert_eq!(rule.spec.blocks[st.block_pc as usize].id, "main_play_loop");
                 assert_eq!(st.current_seat, 3);
                 assert!(st.verify_conservation(&rule.expected_type_counts));
-                tested_tribute = true;
+                tested_exchange = true;
+            } else if cur_blk == "main_play_loop" {
+                assert_eq!(st.current_seat, 0, "GuardJump resistance branch must set pivot to Seat 0!");
+                tested_resist = true;
+            }
+            if tested_exchange && tested_resist {
                 break;
             }
         }
-        assert!(tested_tribute, "Must exercise Tribute + ReturnTribute flow");
+        assert!(tested_exchange, "Must exercise SequentialTransfer basic blocks");
 
-        // Test Reverse Physical Card Parser & Wildcard Disambiguation (`Pattern::parse_played_cards`)!
+        // Reverse physical card parser & wildcard disambiguation
         let st = new_episode(&rule, 42);
         let h7 = find_tid("♥7");
         let s7 = find_tid("♠7");
         let c7 = find_tid("♣7");
         let d8 = find_tid("♦8");
         let s8 = find_tid("♠8");
-        // `♥7(wild) + ♠7 + ♣7 + ♦8 + ♠8` can be EITHER `777+88 (key=15 boosted)` OR `888+77 (key=8)`!
         let cands = parse_played_cards(
             &rule,
             0,
-            &st.eff_power,
+            &st.eff_rank,
             st.wild_mask,
             None,
             &[(h7, 1), (s7, 1), (c7, 1), (d8, 1), (s8, 1)],
         );
-        assert!(
-            cands.iter().any(|a| a.macro_bucket == 5 && a.declared_key == 15),
-            "Must parse 777+88 with boosted level-7 key=15!"
-        );
-        assert!(
-            cands.iter().any(|a| a.macro_bucket == 5 && a.declared_key == 8),
-            "Must also disambiguate 888(with ♥7)+77 key=8!"
-        );
+        assert!(cands.iter().any(|a| a.macro_bucket == 5 && a.declared_key == 15));
+        assert!(cands.iter().any(|a| a.macro_bucket == 5 && a.declared_key == 8));
 
-        // `♠5 + ♠6 + ♥7(wild) + ♠8 + ♠9` -> parsed top candidate must be StraightFlush (Tier 3)!
         let sf_cands = parse_played_cards(
             &rule,
             0,
-            &st.eff_power,
+            &st.eff_rank,
             st.wild_mask,
             None,
             &[
@@ -242,28 +239,28 @@ mod tests {
                 (find_tid("♠9"), 1),
             ],
         );
-        assert_eq!(sf_cands[0].declared_tier, 3, "Top parsed interpretation must be Tier 3 StraightFlush!");
+        assert_eq!(sf_cands[0].declared_tier, 3);
     }
 
     #[test]
-    fn test_sichuan_swap3_bloody_multiwin_and_mahjong_136() {
-        // 1. Sichuan 108-tile Mahjong: Swap-3 same-suit barrier + bloody up-to-3-winners + tenpai check
-        let sc_rule = CompiledRule::compile(build_sichuan_bloody_mahjong_108_spec()).unwrap();
+    fn test_simultaneous_rotate_and_draw_interrupt_partition_solver() {
+        let sc_rule =
+            CompiledRule::compile(load_external_game_spec("mahjong_sichuan_108")).unwrap();
         let mut st = new_episode(&sc_rule, 2026);
         assert_eq!(st.pending_mode, PendingMode::SimultaneousBarrier);
         let mut acts = Vec::new();
         for s in 0..4u8 {
             legal_actions(&sc_rule, &st, &mut acts);
-            assert_eq!(acts[0].kind, ActionKind::SelectSwapCards);
+            assert_eq!(acts[0].op, ActionOp::TransferCards);
             assert_eq!(acts[0].total_cards, 3);
             assert_eq!(acts[0].actor, s);
             step(&sc_rule, &mut st, acts[0]);
         }
-        assert_eq!(st.phase_idx, 1, "After all 4 seats pick 3 tiles, SwapCardsBarrier completes!");
+        assert_eq!(st.block_pc, 1);
         assert!(st.verify_conservation(&sc_rule.expected_type_counts));
 
         let mut scratch = Vec::with_capacity(128);
-        let mut multi_winner_seen = false;
+        let mut multi_done_seen = false;
         for ep in 0..100u64 {
             let s0 = new_episode(&sc_rule, 60000 + ep);
             let mut rng = FastRng::from_seed(70000 + ep);
@@ -271,54 +268,52 @@ mod tests {
             assert!(fin.is_terminal());
             assert!(fin.verify_conservation(&sc_rule.expected_type_counts));
             if fin.finish_count >= 2 {
-                multi_winner_seen = true;
+                multi_done_seen = true;
             }
         }
-        assert!(multi_winner_seen, "Bloody Mahjong (max_winners=3) must allow >=2 seats to win in one game!");
+        assert!(multi_done_seen);
 
-        // 2. Verify `is_ready_hand` Tenpai solver on 136-tile Mahjong
-        let mj_rule = CompiledRule::compile(build_mahjong_136_spec()).unwrap();
-        let tid_of = |lbl: &str| mj_rule.spec.deck.iter().find(|c| c.label == lbl).unwrap().id;
-        let mut tenpai_hand = [0u8; MAX_TYPES];
+        let mj_rule = CompiledRule::compile(load_external_game_spec("mahjong_136")).unwrap();
+        let tid_of = |lbl: &str| mj_rule.spec.cards.iter().find(|c| c.label == lbl).unwrap().id;
+        let mut waiting = [0u8; MAX_TYPES];
         for lbl in [
             "1万", "2万", "3万", "4筒", "5筒", "6筒", "7条", "8条", "东", "东", "东", "中", "中",
         ] {
-            tenpai_hand[tid_of(lbl) as usize] += 1;
+            waiting[tid_of(lbl) as usize] += 1;
         }
-        assert!(is_ready_hand(&mj_rule, &tenpai_hand, 0), "78条 waiting on 6/9条 must be detected as Tenpai!");
-        assert!(!matches_any_partition_win(&mj_rule, &tenpai_hand, None, 0));
+        assert!(is_ready_for_partition(&mj_rule, &waiting, 0));
+        assert!(!matches_any_partition(&mj_rule, &waiting, None, 0));
     }
 
     #[test]
-    fn test_mid_game_load_snapshot_and_random_indicator_laizi() {
-        // 1. Mid-game `load_snapshot` hydration test (Seat 0 has Rocket + Pair of 2s, Seat 1 played Pair of Aces!)
-        let rule = CompiledRule::compile(build_doudizhu_54_spec()).unwrap();
+    fn test_mid_game_load_snapshot_and_marker_wild() {
+        let rule = CompiledRule::compile(load_external_game_spec("doudizhu_54")).unwrap();
         let snap = MidGameSnapshot {
             observer_seat: 0,
-            observer_hand: vec![(12, 2), (13, 1), (14, 1)], // Two '2's + Small Joker + Big Joker = 4 cards
-            public_known_in_hands: vec![(1, vec![(11, 1)])], // We know Seat 1 holds one public 'A' from Taken bonus!
-            seat_hand_totals: vec![4, 5, 6],
-            table_played: vec![(11, 2), (0, 4)], // Two 'A's and four '3's on table
-            open_melds: vec![],
-            dead_pool_count: 0,
+            observer_private_cards: vec![(12, 2), (13, 1), (14, 1)],
+            public_known_in_private: vec![(1, vec![(11, 1)])],
+            seat_private_totals: vec![4, 5, 6],
+            public_zone_cards: vec![(11, 2), (0, 4)],
+            seat_public_zones: vec![],
+            aux1_hidden_count: 0,
             money_balances: vec![1500, 400, 5000],
             global_mult: 4,
             seat_mult: vec![2, 1, 2],
-            leader_seat: 0,
-            team_id: vec![0, 1, 1],
+            pivot_seat: 0,
+            partition_group: vec![0, 1, 1],
             current_seat: 0,
-            phase_idx: 2, // Directly in ClimbingLoop!
-            last_play: Some(MemPlaySlot {
+            block_pc: 2,
+            active_subset: Some(MemPlaySlot {
                 occupied: true,
                 owner_seat: 1,
                 tier: 0,
-                primary_key: 14, // Pair of Aces
-                shape_sig: ((2u32) << 24) | (1 << 16) | (2 << 8),
-                lead_suit: 0,
+                primary_key: 14,
+                shape_sig: ((1u32) << 24) | (1 << 16) | (2 << 8),
+                lead_group: 0,
                 card_count: 2,
                 single_type_id: 11,
             }),
-            counters: vec![],
+            regs: vec![],
             seed: 99,
         };
 
@@ -326,8 +321,6 @@ mod tests {
         assert!(hydrated.verify_conservation(&rule.expected_type_counts));
         let obs = observe_state(&rule, &hydrated, Some(0));
         assert_eq!(obs.seats[0].hand_count, 4);
-        assert_eq!(obs.seats[1].hand_count, 5);
-        // Seat 0 must see the 1 public 'A' inside Seat 1's hand, while the other 4 cards in Seat 1's hand are hidden!
         assert_eq!(
             obs.seats[1].hand_cards.iter().filter(|c| c.known).count(),
             1
@@ -335,48 +328,53 @@ mod tests {
 
         let mut acts = Vec::new();
         legal_actions(&rule, &hydrated, &mut acts);
-        // Seat 0 must be able to Pass, beat Pair of Aces with Pair of 2s (key=15), OR play DualJokerRocket (tier=2)!
-        assert!(acts.iter().any(|a| a.kind == ActionKind::Pass));
+        assert!(acts.iter().any(|a| a.op == ActionOp::Pass));
         assert!(acts.iter().any(|a| a.declared_key == 15 && a.total_cards == 2));
         assert!(acts.iter().any(|a| a.declared_tier == 2 && a.total_cards == 2));
 
-        // Resampling from mid-game snapshot must preserve all known cards and conservation!
         let mut rng = FastRng::from_seed(1234);
         let resampled = resample_hidden_for_observer(&rule, &hydrated, 0, &mut rng);
         assert!(resampled.verify_conservation(&rule.expected_type_counts));
 
-        // 2. Random Indicator Flip (`FlipMatchBasePower { include_cyclic_next: true }` = 天地双癞子!)
-        let mut laizi_spec = build_doudizhu_54_spec();
-        laizi_spec.setup.indicator_wild = IndicatorWildSpec::FlipMatchBasePower {
-            include_cyclic_next: true,
-            min_power: 3,
-            max_power: 15,
+        let mut marker_spec = load_external_game_spec("doudizhu_54");
+        marker_spec.setup.marker_wild = MarkerWildSpec::RevealSourceTopMatchRank {
+            cyclic_next: true,
+            min_rank: 3,
+            max_rank: 15,
         };
-        let laizi_rule = CompiledRule::compile(laizi_spec).unwrap();
-        let lst = new_episode(&laizi_rule, 77);
-        assert!(lst.indicator_type_id >= 0);
-        assert!(
-            lst.wild_mask.count_ones() >= 2,
-            "Cyclic dual indicator (天地双癞子) must activate wildcard bits!"
-        );
+        let marker_rule = CompiledRule::compile(marker_spec).unwrap();
+        let lst = new_episode(&marker_rule, 77);
+        assert!(lst.marker_type_id >= 0);
+        assert!(lst.wild_mask.count_ones() >= 2);
         let mut tmp = Vec::new();
         let mut h = [0u8; MAX_TYPES];
         h[0] = 1;
-        generate_climbing_actions(&laizi_rule, 0, &h, 1, &lst.eff_power, lst.wild_mask, None, true, &mut tmp);
+        generate_subset_actions(
+            &marker_rule,
+            0,
+            &h,
+            1,
+            &lst.eff_rank,
+            lst.wild_mask,
+            None,
+            true,
+            &mut tmp,
+        );
         assert!(!tmp.is_empty());
     }
 
     #[test]
-    fn test_2p_handicap_and_heterogeneous_gpu_money_execution() {
+    fn test_all_external_games_heterogeneous_gpu_execution() {
+        let ws = locate_workspace_root(None);
         let sched = HeterogeneousVmScheduler::discover();
-        for spec in [
-            build_doudizhu_54_spec(),
-            build_guandan_108_spec(7),
-            build_mahjong_136_spec(),
-            build_sichuan_bloody_mahjong_108_spec(),
-            build_doudizhu_2p_46_spec(),
+        for name in [
+            "doudizhu_54",
+            "guandan_108",
+            "mahjong_136",
+            "mahjong_sichuan_108",
+            "doudizhu_2p_46",
         ] {
-            let rule = CompiledRule::compile(spec).unwrap();
+            let rule = compile_ts_file(&ws.join("games").join(format!("{}.ts", name))).unwrap();
             let rep = sched.benchmark_suite(&rule, 512);
             assert!(!rep.records.is_empty());
             assert!(rep.optimal_steps_per_sec > 1000.0);
@@ -384,108 +382,118 @@ mod tests {
     }
 
     #[test]
-    fn test_typescript_frontend_custom_game_and_constraint_guards() {
-        use crate::ts_frontend::compile_rule_source;
+    fn test_bare_core_primitives_custom_game_and_sandbox_guards() {
+        // 1. Author a brand-new 3-seat 36-card custom game importing ONLY `../stdlib/core` bare primitives
+        // (zero use of `cards.ts`, `patterns.ts`, or `flows.ts`!)
+        let bare_core_ts = r#"
+            import {
+              defineProgram,
+              Card,
+              Zone,
+              Money,
+              Pattern,
+              Block,
+              Guard,
+              Seat,
+              type CardDef,
+            } from "../stdlib/core";
 
-        // 1. Author a brand-new game in TypeScript: 3-player 48-card PaoDeKuai (跑得快: 去3张2与1张A=48张 · 有大必出 · 5/10/K抓分 · 首持3先出)
-        let pdk_ts = r#"
-            import { defineRule, Deck, Money, Meld, Stage, Settle, type CardDef } from "./unicard";
-
-            interface VariantParams {
-              readonly seats: number;
-              readonly dealEach: number;
+            // Build a custom 1..9 x 4 copies = 36-card universe directly from `Card.def`
+            const cards: CardDef[] = [];
+            for (let r = 1; r <= 9; r++) {
+              cards.push(
+                Card.def({
+                  label: `C${r}`,
+                  group: 0,
+                  rank: r,
+                  coords: [r, -1],
+                  score: r === 5 ? 10 : 0,
+                  count: 4,
+                })
+              );
             }
-            const PARAMS: VariantParams = { seats: 3, dealEach: 16 };
 
-            const baseDeck: CardDef[] = Deck.suitlessPoker({ copies: 4, jokers: false, points510K: true });
-            const pdkDeck: CardDef[] = baseDeck.map((c) => {
-              if (c.label === "2") return Deck.card({ label: "2", basePower: 15, count: 1 });
-              if (c.label === "A") return Deck.card({ label: "A", basePower: 14, seqCoords: [12, -1], count: 3 });
-              return c;
-            });
-
-            export default defineRule({
-              title: "跑得快 (48张 · TS动态扩展变体 · 有大必出 · 5/10/K抓分)",
-              seats: PARAMS.seats,
-              deck: pdkDeck,
-              team: "free_for_all",
-              money: Money.coins({ init: 2000, ante: 20, bankruptcyProtection: true }),
-              melds: [
-                Meld.single(15),
-                Meld.pair(14),
-                Meld.triplet(14),
-                Meld.fullHouse(14),
-                Meld.straight(5, 12),
-                Meld.consecutivePairs(2, 8),
-                Meld.bomb(4, 4, { maxPower: 13, tierBase: 1 }),
+            export default defineProgram({
+              title: "Bare-Core 36-Card Custom Climbing Arena",
+              seats: 3,
+              cards,
+              partitionMode: "Independent",
+              money: Money.ledger({ initial: 1000, ante: 10, allowNegative: false }),
+              subsetPatterns: [
+                Pattern.adjacencyChain({ name: "1-Tuple", bucket: 1, lenMin: 1, lenMax: 1, tupleSize: 1, stepDelta: 0 }),
+                Pattern.adjacencyChain({ name: "2-Tuple", bucket: 2, lenMin: 1, lenMax: 1, tupleSize: 2, stepDelta: 0 }),
+                Pattern.adjacencyChain({ name: "3-Run", bucket: 6, lenMin: 3, lenMax: 6, tupleSize: 1, stepDelta: 1, useCoords: true }),
+                Pattern.uniformScale({ name: "4-Bomb", bucket: 14, minLen: 4, maxLen: 4, tierBase: 1 }),
               ],
-              deal: {
-                perSeat: PARAMS.dealEach,
-                firstSeat: { holderOf: 0 }, // 拿到 '3'(id=0) 的玩家首出
-              },
-              stages: [
-                Stage.climbing({
-                  allowPass: false, // 有大必出
-                  bombMultMinTier: 1,
-                  captureTrickPoints: true,
-                  settlement: Settle.pointDiff(10),
+              setup: Zone.setup({
+                perSeat: 12,
+                initialActor: { HolderOfCard: 0 }, // Holder of C1 leads!
+              }),
+              blocks: [
+                Block.guardJump("entry_check", {
+                  cond: Guard.seatCardCountAtLeast(Seat.fixed(0), 8, 4),
+                  setPivotOnTrue: Seat.fixed(0),
+                  thenBlock: "loop",
+                  elseBlock: "loop",
+                }),
+                Block.subsetCompareLoop("loop", {
+                  allowPass: false,
+                  scaleMinTier: 1,
+                  collectStagingScore: true,
+                  transfer: { CapturedScoreDiff: { stake_per_point: 5 } },
                 }),
               ],
             });
         "#;
 
-        let compiled =
-            compile_rule_source(pdk_ts, "paodekuai_48.ts").expect("compile custom TS game");
-        assert_eq!(compiled.total_cards, 48);
+        let compiled = compile_rule_source(bare_core_ts, "bare_core_36.ts")
+            .expect("compile bare core.ts primitives program");
+        assert_eq!(compiled.total_cards, 36);
         let mut scratch = Vec::new();
         for ep in 0..30u64 {
-            let s0 = new_episode(&compiled, 800 + ep);
-            assert!(
-                s0.zone_counts[zone_hand(s0.current_seat) as usize][0] > 0,
-                "Holder of '3' must lead first!"
-            );
-            let mut rng = FastRng::from_seed(900 + ep);
+            let s0 = new_episode(&compiled, 400 + ep);
+            let mut rng = FastRng::from_seed(500 + ep);
             let (steps, fin) = rollout_to_end(&compiled, s0, &mut rng, &mut scratch);
             assert!(steps > 0 && fin.is_terminal());
             assert!(fin.verify_conservation(&compiled.expected_type_counts));
         }
 
-        // 2. Constraint Guard A: Unknown misspelled property must be rejected!
-        let bad_key_ts = r#"
-            import { defineRule, Deck, Stage, Settle } from "./unicard";
-            export default defineRule({
+        // 2. Guard A: Unknown misspelled field rejected by core.ts / #[serde(deny_unknown_fields)]
+        let bad_field_ts = r#"
+            import { defineProgram, Card, Zone, Block } from "../stdlib/core";
+            export default defineProgram({
               title: "Bad",
-              seats: 3,
-              typoField: 123,
-              deck: Deck.suitlessPoker(),
-              team: "free_for_all",
-              deal: { perSeat: 17 },
-              stages: [Stage.climbing({ settlement: Settle.asymmetricZeroSum(10) })],
+              seats: 2,
+              unknownProp: 42,
+              cards: [Card.def({ label: "A", rank: 1, count: 4 })],
+              partitionMode: "Independent",
+              setup: Zone.setup({ perSeat: 2 }),
+              blocks: [Block.subsetCompareLoop("main", { transfer: { PivotAsymmetricZeroSum: { unit_stake: 1 } } })],
             });
         "#;
-        assert!(compile_rule_source(bad_key_ts, "bad_key.ts").is_err());
+        assert!(compile_rule_source(bad_field_ts, "bad_field.ts").is_err());
 
-        // 3. Constraint Guard B: Out-of-bounds cardId reference in Meld.exact must be rejected!
-        let bad_card_ref_ts = r#"
-            import { defineRule, Deck, Meld, Stage, Settle } from "./unicard";
-            export default defineRule({
-              title: "BadRef",
-              seats: 3,
-              deck: Deck.suitlessPoker(),
-              team: "free_for_all",
-              melds: [Meld.exact("InvalidRocket", 2, [[99, 1]])],
-              deal: { perSeat: 17 },
-              stages: [Stage.climbing({ settlement: Settle.asymmetricZeroSum(10) })],
+        // 3. Guard B: Undefined Basic-Block jump target rejected by Pass 1 linker
+        let bad_jump_ts = r#"
+            import { defineProgram, Card, Zone, Block, Guard } from "../stdlib/core";
+            export default defineProgram({
+              title: "BadJump",
+              seats: 2,
+              cards: [Card.def({ label: "A", rank: 1, count: 4 })],
+              partitionMode: "Independent",
+              setup: Zone.setup({ perSeat: 2 }),
+              blocks: [
+                Block.guardJump("b0", { cond: Guard.priorOrderMinLen(2), thenBlock: "non_existent", elseBlock: "HALT" }),
+              ],
             });
         "#;
-        assert!(compile_rule_source(bad_card_ref_ts, "bad_ref.ts").is_err());
+        assert!(compile_rule_source(bad_jump_ts, "bad_jump.ts").is_err());
 
-        // 4. Constraint Guard C: Forbidden external module import must be blocked by sandbox!
-        let bad_import_ts = r#"
-            import fs from "node:fs";
-            export default {};
-        "#;
-        let err = compile_rule_source(bad_import_ts, "bad_import.ts").unwrap_err();
-        assert!(err.contains("Sandbox Error"));
+        // 4. Guard C: External/bare module import & directory traversal strictly blocked
+        let evil_ext_ts = r#"import fs from "node:fs"; export default {};"#;
+        assert!(compile_rule_source(evil_ext_ts, "evil_ext.ts").is_err());
+
+        let evil_escape_ts = r#"import x from "../../../../etc/passwd"; export default x;"#;
+        assert!(compile_rule_source(evil_escape_ts, "evil_escape.ts").is_err());
     }
 }

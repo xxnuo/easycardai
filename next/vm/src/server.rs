@@ -1,24 +1,26 @@
-//! Built-in Zero-Dependency HTTP Visual Debugger, `Money` & LLVM IR Inspector,
+//! Built-in Zero-Dependency HTTP Visual Debugger, 5-Primitive IR & Basic-Block Inspector,
 //! Reverse Physical Card Parser (`/api/parse_cards`), and Heterogeneous Benchmark Server.
+//!
+//! Zero built-in game presets: dynamically scans external `games/*.ts` and `stdlib/*.ts` from disk.
 
+use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::path::Path;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
 use crate::compiler::{CompiledRule, RuleCompileReport};
-use crate::ir::RuleSpec;
 use crate::machine::{
     legal_actions, new_episode_with_balances, observe_state, resample_hidden_for_observer, step,
     PlayerObservation,
 };
 use crate::pattern::parse_played_cards;
-use crate::presets::{all_builtin_rule_specs, all_builtin_ts_sources};
 use crate::scheduler::{HardwareInventory, HeterogeneousVmScheduler};
 use crate::simd_ops::FastRng;
-use crate::state::{ActionKind, VmAction, VmState};
-use crate::ts_frontend::compile_rule_source;
+use crate::state::{ActionOp, VmAction, VmState};
+use crate::ts_frontend::{compile_rule_source, compile_ts_file, locate_workspace_root};
 
 const DEBUGGER_HTML: &str = include_str!("../ui/debugger.html");
 
@@ -26,7 +28,7 @@ const DEBUGGER_HTML: &str = include_str!("../ui/debugger.html");
 pub struct FormattedActionItem {
     pub index: usize,
     pub actor: u8,
-    pub kind: ActionKind,
+    pub kind: ActionOp,
     pub tier: u8,
     pub macro_bucket: u8,
     pub label: String,
@@ -55,9 +57,16 @@ pub struct PresetEntry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StdlibFileEntry {
+    pub filename: String,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PresetsResponse {
     pub hardware: HardwareInventory,
     pub presets: Vec<PresetEntry>,
+    pub stdlib_files: Vec<StdlibFileEntry>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -146,7 +155,7 @@ impl DebuggerSession {
             .map(|(idx, a)| FormattedActionItem {
                 index: idx,
                 actor: a.actor,
-                kind: a.kind,
+                kind: a.op,
                 tier: a.declared_tier,
                 macro_bucket: a.macro_bucket,
                 label: format_action_human(&self.rule, a),
@@ -182,6 +191,60 @@ impl DebuggerSession {
     }
 }
 
+pub fn discover_external_games(workspace_root: &Path) -> Result<Vec<(String, String, CompiledRule)>, String> {
+    let games_dir = workspace_root.join("games");
+    let mut paths = Vec::new();
+    if games_dir.is_dir() {
+        for entry in fs::read_dir(&games_dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let p = entry.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".ts") && !name.ends_with(".d.ts") {
+                    paths.push(p);
+                }
+            }
+        }
+        paths.sort();
+    }
+    let mut list = Vec::with_capacity(paths.len());
+    for p in paths {
+        let key = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("game")
+            .to_string();
+        let src = fs::read_to_string(&p).map_err(|e| e.to_string())?;
+        let compiled = compile_ts_file(&p)?;
+        list.push((key, src, compiled));
+    }
+    Ok(list)
+}
+
+pub fn discover_stdlib_sources(workspace_root: &Path) -> Vec<StdlibFileEntry> {
+    let stdlib_dir = workspace_root.join("stdlib");
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(&stdlib_dir) {
+        let mut paths: Vec<_> = rd
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".ts"))
+            })
+            .collect();
+        paths.sort();
+        for p in paths {
+            if let (Some(fname), Ok(source)) = (p.file_name().and_then(|n| n.to_str()), fs::read_to_string(&p)) {
+                out.push(StdlibFileEntry {
+                    filename: format!("stdlib/{}", fname),
+                    source,
+                });
+            }
+        }
+    }
+    out
+}
+
 pub fn format_card_pairs(rule: &CompiledRule, pairs: &[(u8, u8)]) -> String {
     let mut parts = Vec::new();
     for &(tid, cnt) in pairs {
@@ -190,7 +253,7 @@ pub fn format_card_pairs(rule: &CompiledRule, pairs: &[(u8, u8)]) -> String {
         }
         let lbl = rule
             .spec
-            .deck
+            .cards
             .get(tid as usize)
             .map(|c| c.label.as_str())
             .unwrap_or("?");
@@ -203,42 +266,37 @@ pub fn format_card_pairs(rule: &CompiledRule, pairs: &[(u8, u8)]) -> String {
 
 pub fn format_action_human(rule: &CompiledRule, a: &VmAction) -> String {
     let cards = format_card_pairs(rule, &a.pairs[..(a.num_pairs as usize)]);
-    match a.kind {
-        ActionKind::Pass => "不出 / 过 (PASS)".to_string(),
-        ActionKind::BidOrGrab => format!("叫/抢庄 档位 {}", a.param),
-        ActionKind::ShowHandBid => format!("明牌抢庄 档位 {} (x{})", a.param, a.declared_key),
-        ActionKind::SetMultiplier => {
-            if a.param <= 1 {
-                "不加倍 (x1)".to_string()
-            } else if a.declared_tier > 0 {
-                format!("明牌加倍 (x{})", a.param)
+    match a.op {
+        ActionOp::Pass => "PASS (放弃/过)".to_string(),
+        ActionOp::SelectOption => {
+            if a.declared_tier > 0 {
+                format!("SelectOption(val={}, expose_zone=true, x{})", a.param, a.declared_key.max(1))
             } else {
-                format!("加倍 (x{})", a.param)
+                format!("SelectOption(val={})", a.param)
             }
         }
-        ActionKind::GiveTribute => format!("进贡最大牌 [{}]", cards),
-        ActionKind::ReturnTribute => format!("还贡暗传 [{}]", cards),
-        ActionKind::SelectSwapCards => format!("盲选换牌 [{}]", cards),
-        ActionKind::PlaySubset => {
+        ActionOp::TransferCards => format!("TransferCards [{}]", cards),
+        ActionOp::EmitSubset => {
             if a.declared_tier > 0 {
                 format!(
-                    "炸弹/高阶牌 [Tier {}] {} (key={})",
+                    "EmitSubset [Tier {}] {} (key={})",
                     a.declared_tier, cards, a.declared_key
                 )
             } else {
                 format!(
-                    "出牌 {} (key={}, bucket={})",
+                    "EmitSubset {} (key={}, bucket={})",
                     cards, a.declared_key, a.macro_bucket
                 )
             }
         }
-        ActionKind::DiscardSingle => format!("打牌 [{}]", cards),
-        ActionKind::DeclareSelfWin => "🀄 自摸和牌 (TSUMO)!".to_string(),
-        ActionKind::DeclareConcealedQuad => format!("暗杠 [{}]", cards),
-        ActionKind::ClaimDiscardWin => format!("🀄 荣和胡牌 [{}]!", cards),
-        ActionKind::ClaimOpenQuad => format!("明杠 [{}]", cards),
-        ActionKind::ClaimTriplet => format!("碰牌 [{}]", cards),
-        ActionKind::ClaimSequence => format!("吃牌搭子 [{}]", cards),
+        ActionOp::ExposeTuple => format!("ExposeTuple(mode={}) [{}]", a.param, cards),
+        ActionOp::DeclarePartition => {
+            if a.param == 0 {
+                "DeclarePartition (Self)".to_string()
+            } else {
+                format!("DeclarePartition (Claim [{}])", cards)
+            }
+        }
     }
 }
 
@@ -247,33 +305,39 @@ pub fn run_debugger_server(host: &str, port: u16) -> Result<(), String> {
     let listener =
         TcpListener::bind(&addr).map_err(|e| format!("Failed to bind {}: {}", addr, e))?;
 
+    let ws_root = locate_workspace_root(None);
+    let external_games = discover_external_games(&ws_root)?;
+    if external_games.is_empty() {
+        return Err(format!("No external .ts games found in {}/games", ws_root.display()));
+    }
+    let stdlib_files = discover_stdlib_sources(&ws_root);
     let scheduler = HeterogeneousVmScheduler::discover();
-    let builtins = all_builtin_rule_specs();
-    let default_rule = CompiledRule::compile(builtins[0].1.clone())?;
+    let default_rule = external_games[0].2.clone();
     let session = Mutex::new(DebuggerSession::new(default_rule, 42, None));
 
     println!("================================================================");
-    println!("  UniCard-VM v0.2 Visual Debugger & Benchmark Server listening:");
+    println!("  UniCard-VM v0.4 Pure 5-Primitive Visual Debugger listening:");
     println!("  Address -> {}", addr);
     println!(
-        "  CPU: {}T ({}) | Hardware GPUs: {}",
+        "  CPU: {}T ({}) | Hardware GPUs: {} | External TS Games: {}",
         scheduler.cpu_threads,
         scheduler.cpu_simd,
-        scheduler.gpus.len()
+        scheduler.gpus.len(),
+        external_games.len()
     );
-    for g in &scheduler.gpus {
-        println!(
-            "    - GPU #{}: {} ({})",
-            g.info.index, g.info.name, g.info.backend
-        );
-    }
     println!("================================================================");
 
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else {
             continue;
         };
-        let _ = handle_http_connection(&mut stream, &scheduler, &builtins, &session);
+        let _ = handle_http_connection(
+            &mut stream,
+            &scheduler,
+            &external_games,
+            &stdlib_files,
+            &session,
+        );
     }
     Ok(())
 }
@@ -281,7 +345,8 @@ pub fn run_debugger_server(host: &str, port: u16) -> Result<(), String> {
 fn handle_http_connection(
     stream: &mut std::net::TcpStream,
     scheduler: &HeterogeneousVmScheduler,
-    builtins: &[(&'static str, RuleSpec)],
+    external_games: &[(String, String, CompiledRule)],
+    stdlib_files: &[StdlibFileEntry],
     session: &Mutex<DebuggerSession>,
 ) -> Result<(), String> {
     let mut buf = vec![0u8; 65536];
@@ -333,25 +398,18 @@ fn handle_http_connection(
         ),
 
         ("GET", "/api/presets") => {
-            let ts_map = all_builtin_ts_sources();
-            let presets = builtins
+            let presets = external_games
                 .iter()
-                .map(|(k, spec)| {
-                    let ts_code = ts_map
-                        .iter()
-                        .find(|(tk, _)| tk == k)
-                        .map(|(_, src)| (*src).to_string())
-                        .unwrap_or_else(|| serde_json::to_string_pretty(spec).unwrap_or_default());
-                    PresetEntry {
-                        key: (*k).to_string(),
-                        title: spec.title.clone(),
-                        spec_json: ts_code,
-                    }
+                .map(|(k, ts_src, compiled)| PresetEntry {
+                    key: k.clone(),
+                    title: compiled.spec.title.clone(),
+                    spec_json: ts_src.clone(),
                 })
                 .collect();
             let resp = PresetsResponse {
                 hardware: scheduler.inventory(),
                 presets,
+                stdlib_files: stdlib_files.to_vec(),
             };
             let json = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
             write_http_response(stream, 200, "application/json", &json)
@@ -363,13 +421,12 @@ fn handle_http_connection(
             let compiled = if let Some(custom) = req.custom_spec_json {
                 compile_rule_source(&custom, "live_editor.ts")?
             } else {
-                let key = req.preset_key.as_deref().unwrap_or("doudizhu_54");
-                let spec = builtins
+                let key = req.preset_key.as_deref().unwrap_or("");
+                external_games
                     .iter()
-                    .find(|(k, _)| *k == key)
-                    .map(|(_, s)| s.clone())
-                    .unwrap_or_else(|| builtins[0].1.clone());
-                CompiledRule::compile(spec)?
+                    .find(|(k, _, _)| k == key)
+                    .map(|(_, _, c)| c.clone())
+                    .unwrap_or_else(|| external_games[0].2.clone())
             };
             let mut guard = session.lock().unwrap();
             *guard = DebuggerSession::new(compiled, req.seed, req.custom_balances.as_deref());
@@ -484,7 +541,7 @@ fn handle_http_connection(
                 if tok.is_empty() {
                     continue;
                 }
-                if let Some(c) = guard.rule.spec.deck.iter().find(|c| c.label == tok) {
+                if let Some(c) = guard.rule.spec.cards.iter().find(|c| c.label == tok) {
                     if let Some(p) = pairs.iter_mut().find(|p| p.0 == c.id) {
                         p.1 += 1;
                     } else {
@@ -495,7 +552,7 @@ fn handle_http_connection(
             let parsed = parse_played_cards(
                 &guard.rule,
                 guard.state.current_seat,
-                &guard.state.eff_power,
+                &guard.state.eff_rank,
                 guard.state.wild_mask,
                 None,
                 &pairs,
@@ -598,13 +655,16 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let server_thread = std::thread::spawn(move || {
+            let ws_root = locate_workspace_root(None);
+            let games = discover_external_games(&ws_root).unwrap();
+            let stdlib_files = discover_stdlib_sources(&ws_root);
             let sched = HeterogeneousVmScheduler::discover();
-            let builtins = all_builtin_rule_specs();
-            let rule = CompiledRule::compile(builtins[0].1.clone()).unwrap();
+            let rule = games[0].2.clone();
             let session = Mutex::new(DebuggerSession::new(rule, 42, None));
             for _ in 0..7 {
                 let (mut stream, _) = listener.accept().unwrap();
-                handle_http_connection(&mut stream, &sched, &builtins, &session).unwrap();
+                handle_http_connection(&mut stream, &sched, &games, &stdlib_files, &session)
+                    .unwrap();
             }
         });
 
@@ -612,7 +672,11 @@ mod tests {
         assert!(r_html.contains("200 OK") && r_html.contains("UniCard-VM"));
 
         let r_presets = send_raw_req(addr, "GET", "/api/presets", "");
-        assert!(r_presets.contains("mahjong_sichuan_108") && r_presets.contains("guandan_108"));
+        assert!(
+            r_presets.contains("mahjong_sichuan_108")
+                && r_presets.contains("guandan_108")
+                && r_presets.contains("stdlib/core.ts")
+        );
 
         let r_init = send_raw_req(
             addr,
@@ -642,7 +706,10 @@ mod tests {
         assert!(r_undo.contains(r#""undo_depth":0"#));
 
         let r_res = send_raw_req(addr, "POST", "/api/resample", r#"{"seat":0}"#);
-        assert!(r_res.contains(r#""feasibility_respected":true"#));
+        assert!(
+            r_res.contains(r#""conservation_ok":true"#)
+                && r_res.contains(r#""feasibility_respected":true"#)
+        );
 
         server_thread.join().unwrap();
     }

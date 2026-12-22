@@ -1,0 +1,401 @@
+//! FOSG State Projection (`observe_state`), Mid-Game Hydration (`load_snapshot`), & Hidden Resampling.
+
+use serde::{Deserialize, Serialize};
+
+use crate::compiler::CompiledRule;
+use crate::ir::*;
+use crate::machine::{add_histogram, sub_histogram};
+use crate::money::MoneyLedger;
+use crate::simd_ops::FastRng;
+use crate::state::*;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlayerObservation {
+    pub observer_seat: Option<u8>,
+    pub phase_idx: u8,
+    pub block_id: String,
+    pub pending_mode: PendingMode,
+    pub current_seat: u8,
+    pub step_count: u16,
+    pub redeal_count: u8,
+    pub indicator_label: Option<String>,
+    pub global_mult: i32,
+    pub seat_mult: Vec<i32>,
+    pub team_id: Vec<u8>,
+    pub money_balance: Vec<i64>,
+    pub money_entry_cap: Vec<i64>,
+    pub money_net_delta: Vec<i64>,
+    pub money_pot: i64,
+    pub money_rake: i64,
+    pub stack: Vec<i64>,
+    pub payoff_delta: Vec<i64>,
+    pub play_counts: Vec<u16>,
+    pub captured_points: Vec<i32>,
+    pub trick_points_acc: i32,
+    pub winner_team: i8,
+    pub counters: Vec<i32>,
+    pub mem_last_play: MemPlaySlot,
+    pub mem_last_discard: MemPlaySlot,
+    pub stock_remaining: u16,
+    pub dead_pool_count: u16,
+    pub bonus_cards: Vec<ObservedCard>,
+    pub table_cards: Vec<ObservedCard>,
+    pub seats: Vec<SeatObservation>,
+    pub unknown_type_pool: Vec<(u8, String, u8)>,
+    pub conservation_ok: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ObservedCard {
+    pub inst_idx: u16,
+    pub known: bool,
+    pub is_public_known_in_hand: bool,
+    pub type_id: Option<u8>,
+    pub label: String,
+    pub suit: i16,
+    pub is_wild: bool,
+    pub known_mask: u16,
+    pub feasible_count: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SeatObservation {
+    pub seat: u8,
+    pub team: u8,
+    pub hand_count: u16,
+    pub hand_cards: Vec<ObservedCard>,
+    pub open_meld_cards: Vec<ObservedCard>,
+    pub feasible_union_mask_hex: String,
+    pub deduced_eliminated_labels: Vec<String>,
+}
+
+pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmState, String> {
+    let n = rule.spec.num_seats;
+    if snap.observer_seat >= n || snap.seat_private_totals.len() != n as usize {
+        return Err("Invalid snapshot seat bounds".into());
+    }
+    let mut st = VmState::zeroed();
+    st.num_seats = n;
+    st.active_mask = (1u16 << n) - 1;
+    st.step_dir = 1;
+
+    let custom_bal = (snap.money_balances.len() == n as usize).then_some(snap.money_balances.as_slice());
+    st.money = MoneyLedger::init(&rule.spec.money, n, custom_bal);
+    if custom_bal.is_some() {
+        for s in 0..(n as usize) {
+            st.money.balance[s] = snap.money_balances[s];
+            st.money.entry_cap[s] = snap.money_balances[s].max(0);
+            st.money.net_delta[s] = 0;
+        }
+        st.money.pot = 0;
+        st.money.rake_collected = 0;
+    }
+    st.money.global_mult = snap.global_mult.max(1);
+    for (s, &m) in snap.seat_mult.iter().enumerate().take(n as usize) {
+        st.money.seat_mult[s] = m.max(1);
+    }
+    for &(r, v) in rule.spec.setup.init_regs.iter().chain(snap.regs.iter()) {
+        if (r as usize) < MAX_REGS {
+            st.regs[r as usize] = v;
+        }
+    }
+
+    let mut dummy_rng = FastRng::from_seed(snap.seed ^ 0x55AA_55AA);
+    for tid in 0..rule.num_types {
+        st.eff_rank[tid] = rule.compute_static_eff_rank(tid, &st.regs);
+    }
+    st.wild_mask = rule.compute_base_wild_mask(&st.regs);
+
+    let mut rem_deck = rule.expected_type_counts;
+    let pub_all = (1u16 << n) - 1;
+    let mut inst_idx = 0usize;
+
+    let emit_known = |st: &mut VmState, cur: &mut usize, rem: &mut [u8; MAX_TYPES], zone: u8, tid: u8, cnt: u8, kmask: u16| -> Result<(), String> {
+        if (tid as usize) >= rule.num_types || rem[tid as usize] < cnt {
+            return Err(format!("Snapshot card conservation violation on type {}", tid));
+        }
+        rem[tid as usize] -= cnt;
+        let cdef = &rule.spec.cards[tid as usize];
+        let feas = if kmask == pub_all { 1u128 << tid } else { rule.back_domain_masks[(cdef.back_group as usize).min(15)] };
+        for _ in 0..cnt {
+            st.instances[*cur] = CardInst {
+                type_id: tid,
+                zone_id: zone,
+                back_group: cdef.back_group,
+                order_idx: (*cur & 0xFF) as u8,
+                known_mask: kmask,
+                public_feasible: feas,
+            };
+            add_histogram(st, zone, tid, 1);
+            *cur += 1;
+        }
+        Ok(())
+    };
+
+    let obs_zone = zone_seat_private(snap.observer_seat);
+    let mut placed = vec![0u16; n as usize];
+    for &(tid, cnt) in &snap.observer_private_cards {
+        emit_known(&mut st, &mut inst_idx, &mut rem_deck, obs_zone, tid, cnt, 1u16 << snap.observer_seat)?;
+        placed[snap.observer_seat as usize] += cnt as u16;
+    }
+    if placed[snap.observer_seat as usize] != snap.seat_private_totals[snap.observer_seat as usize] {
+        return Err("Observer private cards sum mismatch".into());
+    }
+
+    for (seat, cards) in &snap.public_known_in_private {
+        if *seat >= n { continue; }
+        if *seat == snap.observer_seat {
+            for &(tid, mut cnt) in cards {
+                for inst in &mut st.instances[..inst_idx] {
+                    if cnt == 0 { break; }
+                    if inst.zone_id == obs_zone && inst.type_id == tid && inst.known_mask != pub_all {
+                        inst.known_mask = pub_all;
+                        inst.public_feasible = 1u128 << tid;
+                        cnt -= 1;
+                    }
+                }
+            }
+        } else {
+            for &(tid, cnt) in cards {
+                emit_known(&mut st, &mut inst_idx, &mut rem_deck, zone_seat_private(*seat), tid, cnt, pub_all)?;
+                placed[*seat as usize] += cnt as u16;
+            }
+        }
+    }
+
+    for &(tid, cnt) in &snap.public_zone_cards {
+        emit_known(&mut st, &mut inst_idx, &mut rem_deck, ZONE_PUBLIC, tid, cnt, pub_all)?;
+    }
+    for (seat, cards) in &snap.seat_public_zones {
+        if *seat < n {
+            for &(tid, cnt) in cards {
+                emit_known(&mut st, &mut inst_idx, &mut rem_deck, zone_seat_public(*seat), tid, cnt, pub_all)?;
+            }
+        }
+    }
+
+    let mut unseen_pool = Vec::with_capacity(MAX_CARDS);
+    for tid in 0..rule.num_types {
+        for _ in 0..rem_deck[tid] { unseen_pool.push(tid as u8); }
+    }
+    for i in (1..unseen_pool.len()).rev() {
+        unseen_pool.swap(i, dummy_rng.next_bounded(i + 1));
+    }
+
+    let mut pool_cur = 0usize;
+    for s in 0..n {
+        if s == snap.observer_seat { continue; }
+        let tot = snap.seat_private_totals[s as usize];
+        if placed[s as usize] > tot { return Err("Public known exceeds private total".into()); }
+        let need = (tot - placed[s as usize]) as usize;
+        if pool_cur + need > unseen_pool.len() { return Err("Not enough unseen cards".into()); }
+        let hz = zone_seat_private(s);
+        for _ in 0..need {
+            let tid = unseen_pool[pool_cur];
+            pool_cur += 1;
+            let cdef = &rule.spec.cards[tid as usize];
+            st.instances[inst_idx] = CardInst {
+                type_id: tid, zone_id: hz, back_group: cdef.back_group,
+                order_idx: (inst_idx & 0xFF) as u8, known_mask: 1u16 << s,
+                public_feasible: rule.back_domain_masks[(cdef.back_group as usize).min(15)],
+            };
+            add_histogram(&mut st, hz, tid, 1);
+            inst_idx += 1;
+        }
+        if tot == 0 {
+            st.finished_mask |= 1u16 << s;
+            st.finish_order[st.finish_count as usize] = s;
+            st.finish_count += 1;
+        }
+    }
+
+    let aux1_n = snap.aux1_hidden_count as usize;
+    if pool_cur + aux1_n > unseen_pool.len() { return Err("Not enough unseen cards for aux1".into()); }
+    for _ in 0..aux1_n {
+        let tid = unseen_pool[pool_cur];
+        pool_cur += 1;
+        let cdef = &rule.spec.cards[tid as usize];
+        st.instances[inst_idx] = CardInst {
+            type_id: tid, zone_id: ZONE_AUX1, back_group: cdef.back_group,
+            order_idx: (inst_idx & 0xFF) as u8, known_mask: 0,
+            public_feasible: rule.back_domain_masks[(cdef.back_group as usize).min(15)],
+        };
+        add_histogram(&mut st, ZONE_AUX1, tid, 1);
+        inst_idx += 1;
+    }
+
+    let src_start = inst_idx as u16;
+    while pool_cur < unseen_pool.len() {
+        let tid = unseen_pool[pool_cur];
+        pool_cur += 1;
+        let cdef = &rule.spec.cards[tid as usize];
+        st.instances[inst_idx] = CardInst {
+            type_id: tid, zone_id: ZONE_SOURCE, back_group: cdef.back_group,
+            order_idx: (inst_idx & 0xFF) as u8, known_mask: 0,
+            public_feasible: rule.back_domain_masks[(cdef.back_group as usize).min(15)],
+        };
+        add_histogram(&mut st, ZONE_SOURCE, tid, 1);
+        inst_idx += 1;
+    }
+
+    st.num_cards = inst_idx as u16;
+    st.source_cursor = src_start;
+    st.source_end = (inst_idx.saturating_sub(rule.spec.setup.source_tail_reserve as usize).max(src_start as usize)) as u16;
+    st.pivot_seat = snap.pivot_seat.min(n - 1);
+    for (s, &g) in snap.partition_group.iter().enumerate().take(n as usize) {
+        st.partition_group[s] = g;
+        st.partition_known_mask[s] = pub_all;
+    }
+    st.block_pc = snap.block_pc.min((rule.spec.blocks.len() - 1) as u8);
+    st.pending_mode = PendingMode::Sequential;
+    st.current_seat = snap.current_seat.min(n - 1);
+    if let Some(lp) = snap.active_subset {
+        st.mem_slots[MEM_ACTIVE_SUBSET] = lp;
+    }
+    st.drawn_this_turn = st.zone_totals[zone_seat_private(st.current_seat) as usize] % 3 == 2;
+    Ok(st)
+}
+
+pub fn resample_hidden_for_observer(_rule: &CompiledRule, st: &VmState, observer_seat: u8, rng: &mut FastRng) -> VmState {
+    let mut cloned = *st;
+    let obs_bit = 1u16 << observer_seat;
+    let mut unknown_indices = [0u16; MAX_CARDS];
+    let mut unknown_types = [0u8; MAX_CARDS];
+    let mut u_len = 0usize;
+
+    for idx in 0..(cloned.num_cards as usize) {
+        if (cloned.instances[idx].known_mask & obs_bit) == 0 {
+            let z = cloned.instances[idx].zone_id;
+            let t = cloned.instances[idx].type_id;
+            sub_histogram(&mut cloned, z, t, 1);
+            unknown_indices[u_len] = idx as u16;
+            unknown_types[u_len] = t;
+            u_len += 1;
+        }
+    }
+    for i in (1..u_len).rev() {
+        unknown_types.swap(i, rng.next_bounded(i + 1));
+    }
+    unknown_indices[..u_len].sort_unstable_by_key(|&idx| cloned.instances[idx as usize].public_feasible.count_ones());
+
+    for slot_pos in 0..u_len {
+        let inst_idx = unknown_indices[slot_pos] as usize;
+        let feas = cloned.instances[inst_idx].public_feasible;
+        let mut chosen_pos = slot_pos;
+        for cand_pos in slot_pos..u_len {
+            if (feas & (1u128 << unknown_types[cand_pos])) != 0 {
+                chosen_pos = cand_pos;
+                break;
+            }
+        }
+        unknown_types.swap(slot_pos, chosen_pos);
+        let tid = unknown_types[slot_pos];
+        cloned.instances[inst_idx].type_id = tid;
+        let z = cloned.instances[inst_idx].zone_id;
+        add_histogram(&mut cloned, z, tid, 1);
+    }
+    cloned
+}
+
+pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8>) -> PlayerObservation {
+    let wild_mask = st.wild_mask;
+    let pub_all = st.public_mask_all();
+
+    let project_zone = |zone_id: u8| -> Vec<ObservedCard> {
+        let mut list = Vec::new();
+        for idx in 0..(st.num_cards as usize) {
+            let inst = &st.instances[idx];
+            if inst.zone_id != zone_id { continue; }
+            let visible = observer_seat.is_none_or(|s| (inst.known_mask & (1u16 << s)) != 0);
+            if visible {
+                let cdef = &rule.spec.cards[inst.type_id as usize];
+                list.push(ObservedCard {
+                    inst_idx: idx as u16, known: true, is_public_known_in_hand: inst.known_mask == pub_all,
+                    type_id: Some(inst.type_id), label: cdef.label.clone(), suit: cdef.group,
+                    is_wild: (wild_mask & (1u128 << inst.type_id)) != 0,
+                    known_mask: inst.known_mask, feasible_count: inst.public_feasible.count_ones(),
+                });
+            } else {
+                list.push(ObservedCard {
+                    inst_idx: idx as u16, known: false, is_public_known_in_hand: false,
+                    type_id: None, label: "🂠 ?".into(), suit: -1, is_wild: false,
+                    known_mask: inst.known_mask, feasible_count: inst.public_feasible.count_ones(),
+                });
+            }
+        }
+        list.sort_by(|a, b| match (a.type_id, b.type_id) {
+            (Some(ta), Some(tb)) => st.eff_rank[tb as usize].cmp(&st.eff_rank[ta as usize]).then_with(|| ta.cmp(&tb)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.inst_idx.cmp(&b.inst_idx),
+        });
+        list
+    };
+
+    let mut unknown_counts = rule.expected_type_counts;
+    if let Some(s) = observer_seat {
+        let sbit = 1u16 << s;
+        for inst in &st.instances[..(st.num_cards as usize)] {
+            if (inst.known_mask & sbit) != 0 {
+                unknown_counts[inst.type_id as usize] = unknown_counts[inst.type_id as usize].saturating_sub(1);
+            }
+        }
+    } else {
+        unknown_counts = [0; MAX_TYPES];
+    }
+    let unknown_type_pool: Vec<(u8, String, u8)> = (0..rule.num_types)
+        .filter(|&t| unknown_counts[t] > 0)
+        .map(|t| (t as u8, rule.spec.cards[t].label.clone(), unknown_counts[t]))
+        .collect();
+
+    let mut seats = Vec::with_capacity(st.num_seats as usize);
+    for s in 0..st.num_seats {
+        let hz = zone_seat_private(s);
+        let mz = zone_seat_public(s);
+        let mut feas_union = 0u128;
+        let mut has_hidden = false;
+        for inst in &st.instances[..(st.num_cards as usize)] {
+            if inst.zone_id == hz && inst.known_mask != pub_all {
+                feas_union |= inst.public_feasible;
+                has_hidden = true;
+            }
+        }
+        let mut deduced_eliminated_labels = Vec::new();
+        if has_hidden {
+            let elim = rule.all_types_mask & !feas_union;
+            for tid in 0..rule.num_types {
+                if (elim & (1u128 << tid)) != 0 {
+                    deduced_eliminated_labels.push(rule.spec.cards[tid].label.clone());
+                }
+            }
+        }
+        seats.push(SeatObservation {
+            seat: s, team: st.partition_group[s as usize], hand_count: st.zone_totals[hz as usize],
+            hand_cards: project_zone(hz), open_meld_cards: project_zone(mz),
+            feasible_union_mask_hex: format!("0x{:024x}", feas_union), deduced_eliminated_labels,
+        });
+    }
+
+    let n_usize = st.num_seats as usize;
+    let indicator_label = (st.marker_type_id >= 0 && (st.marker_type_id as usize) < rule.spec.cards.len())
+        .then(|| rule.spec.cards[st.marker_type_id as usize].label.clone());
+    let block_id = rule.spec.blocks.get(st.block_pc as usize).map(|b| b.id.clone()).unwrap_or_else(|| "HALT".into());
+    let money_bal = st.money.balance[..n_usize].to_vec();
+    let money_delta = st.money.net_delta[..n_usize].to_vec();
+
+    PlayerObservation {
+        observer_seat, phase_idx: st.block_pc, block_id, pending_mode: st.pending_mode,
+        current_seat: st.current_seat, step_count: st.step_count, redeal_count: st.redeal_count,
+        indicator_label, global_mult: st.money.global_mult, seat_mult: st.money.seat_mult[..n_usize].to_vec(),
+        team_id: st.partition_group[..n_usize].to_vec(), money_balance: money_bal.clone(),
+        money_entry_cap: st.money.entry_cap[..n_usize].to_vec(), money_net_delta: money_delta.clone(),
+        money_pot: st.money.pot, money_rake: st.money.rake_collected, stack: money_bal, payoff_delta: money_delta,
+        play_counts: st.emit_counts[..n_usize].to_vec(), captured_points: st.captured_scores[..n_usize].to_vec(),
+        trick_points_acc: st.staging_score_acc, winner_team: st.winning_group, counters: st.regs.to_vec(),
+        mem_last_play: st.mem_slots[MEM_ACTIVE_SUBSET], mem_last_discard: st.mem_slots[MEM_LAST_SINGLE],
+        stock_remaining: st.source_end.saturating_sub(st.source_cursor),
+        dead_pool_count: st.zone_totals[ZONE_AUX1 as usize], bonus_cards: project_zone(ZONE_AUX0),
+        table_cards: project_zone(ZONE_PUBLIC), seats, unknown_type_pool,
+        conservation_ok: st.verify_conservation(&rule.expected_type_counts),
+    }
+}

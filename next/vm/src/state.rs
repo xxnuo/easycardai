@@ -1,25 +1,26 @@
 //! Zero-heap-allocation dual-view `VmState` (`Copy`, cache-line aligned)
-//! embedding the 4 First-Class Objects: `Zone`, `Money`, `Pattern` slots, and `Turn` state.
+//! embedding the 5 pure First-Class Citizens: `Card` instances, `Zone` containers,
+//! `Money` ledger & registers, `Pattern` memory slots, and `Block` execution state.
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{MAX_CARDS, MAX_COUNTERS, MAX_MEM_SLOTS, MAX_SEATS, MAX_TYPES, MAX_ZONES};
+use crate::ir::{MAX_CARDS, MAX_MEM_SLOTS, MAX_REGS, MAX_SEATS, MAX_TYPES, MAX_ZONES};
 use crate::money::MoneyLedger;
 
-pub const ZONE_STOCK: u8 = 0;
-pub const ZONE_TABLE: u8 = 1;
-pub const ZONE_BONUS: u8 = 2;
-pub const ZONE_DEAD_POOL: u8 = 3;
-pub const ZONE_TRICK: u8 = 24;
-pub const ZONE_INDICATOR: u8 = 25;
+pub const ZONE_SOURCE: u8 = 0;
+pub const ZONE_PUBLIC: u8 = 1;
+pub const ZONE_AUX0: u8 = 2;
+pub const ZONE_AUX1: u8 = 3;
+pub const ZONE_STAGING: u8 = 24;
+pub const ZONE_MARKER: u8 = 25;
 
 #[inline(always)]
-pub const fn zone_hand(seat: u8) -> u8 {
+pub const fn zone_seat_private(seat: u8) -> u8 {
     4 + seat
 }
 
 #[inline(always)]
-pub const fn zone_meld(seat: u8) -> u8 {
+pub const fn zone_seat_public(seat: u8) -> u8 {
     14 + seat
 }
 
@@ -28,9 +29,9 @@ pub const fn zone_meld(seat: u8) -> u8 {
 pub struct CardInst {
     pub type_id: u8,
     pub zone_id: u8,
-    pub back_tag: u8,
+    pub back_group: u8,
     pub order_idx: u8,
-    /// FOSG subset observer bitmask: bit `i` == 1 iff seat `i` knows exact `type_id`.
+    /// FOSG observer bitmask: bit `i` == 1 iff seat `i` knows exact `type_id`.
     pub known_mask: u16,
     /// Belief-SG public deductive feasibility mask over card types `0..MAX_TYPES`.
     pub public_feasible: u128,
@@ -41,7 +42,7 @@ impl Default for CardInst {
         Self {
             type_id: 0,
             zone_id: 0,
-            back_tag: 0,
+            back_group: 0,
             order_idx: 0,
             known_mask: 0,
             public_feasible: 0,
@@ -57,39 +58,37 @@ pub struct MemPlaySlot {
     pub tier: u8,
     pub primary_key: i16,
     pub shape_sig: u32,
-    pub lead_suit: i16,
+    pub lead_group: i16,
     pub card_count: u8,
     pub single_type_id: u8,
 }
 
-pub const MEM_LAST_PLAY: usize = 0;
-pub const MEM_LAST_DISCARD: usize = 1;
+pub const MEM_ACTIVE_SUBSET: usize = 0;
+pub const MEM_LAST_SINGLE: usize = 1;
 
+/// Pure game-agnostic VM atomic action opcodes (6 universal primitives).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ActionKind {
+pub enum ActionOp {
+    /// Decline / yield current decision or interrupt window.
     Pass = 0,
-    BidOrGrab = 1,
-    SetMultiplier = 2,
-    PlaySubset = 3,
-    DiscardSingle = 4,
-    DeclareSelfWin = 5,
-    DeclareConcealedQuad = 6,
-    ClaimDiscardWin = 7,
-    ClaimOpenQuad = 8,
-    ClaimTriplet = 9,
-    ClaimSequence = 10,
-    ShowHandBid = 11,
-    GiveTribute = 12,
-    ReturnTribute = 13,
-    SelectSwapCards = 14,
+    /// Choose discrete integer option (`param` = level/scale, `declared_tier` = expose private zone flag).
+    SelectOption = 1,
+    /// Transfer selected card(s) between `Zone`s (`SeatPrivate -> Public/Staging/SeatPrivate`).
+    TransferCards = 2,
+    /// Emit a multiset matching a `SubsetPattern` (beating `MEM_ACTIVE_SUBSET` when occupied).
+    EmitSubset = 3,
+    /// Expose a matched tuple/chain into `SeatPublic[actor]` (`param`: 0=self4, 1=claim2_adj, 2=claim2_eq, 3=claim3_eq).
+    ExposeTuple = 4,
+    /// Prove `SeatPrivate[actor]` (+ optional claimed card when `param == 1`) satisfies `PartitionPattern`.
+    DeclarePartition = 5,
 }
 
 /// Compact zero-heap action descriptor (`Copy`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VmAction {
-    pub kind: ActionKind,
+    pub op: ActionOp,
     pub actor: u8,
     pub macro_bucket: u8,
     pub declared_tier: u8,
@@ -103,9 +102,9 @@ pub struct VmAction {
 
 impl VmAction {
     #[inline(always)]
-    pub const fn empty(kind: ActionKind, actor: u8) -> Self {
+    pub const fn empty(op: ActionOp, actor: u8) -> Self {
         Self {
-            kind,
+            op,
             actor,
             macro_bucket: 0,
             declared_tier: 0,
@@ -144,7 +143,7 @@ impl VmAction {
 pub enum PendingMode {
     Sequential = 0,
     SimultaneousBarrier = 1,
-    PriorityClaimWindow = 2,
+    PriorityInterrupt = 2,
     Terminal = 3,
 }
 
@@ -152,131 +151,124 @@ pub enum PendingMode {
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
 pub struct VmState {
-    // 1. Zone & Particle Multiset Object
+    // 1. Zone & Card Particle Multiset Object
     pub num_cards: u16,
-    pub stock_cursor: u16,
-    pub stock_end: u16,
+    pub source_cursor: u16,
+    pub source_end: u16,
     pub instances: [CardInst; MAX_CARDS],
     pub zone_counts: [[u8; MAX_TYPES]; MAX_ZONES],
     pub zone_presence: [u128; MAX_ZONES],
     pub zone_totals: [u16; MAX_ZONES],
 
-    // Dynamic runtime card attributes (supports level boost & flipped random laizi/indicator!)
-    pub eff_power: [i16; MAX_TYPES],
+    // Dynamic runtime card attributes
+    pub eff_rank: [i16; MAX_TYPES],
     pub wild_mask: u128,
-    pub indicator_type_id: i16,
+    pub marker_type_id: i16,
 
-    // 2. Pattern Memory Object
+    // 2. Pattern Memory Slots
     pub mem_slots: [MemPlaySlot; MAX_MEM_SLOTS],
 
-    // 3. First-Class Money Ledger Object
+    // 3. First-Class Money Ledger & Scalar Registers
     pub money: MoneyLedger,
+    pub regs: [i32; MAX_REGS],
 
-    // 4. Turn, Coalition & Stage Registers
+    // 4. Seat Partition & Completion State
     pub num_seats: u8,
     pub active_mask: u16,
     pub finished_mask: u16,
     pub finish_order: [u8; MAX_SEATS],
     pub finish_count: u8,
 
-    pub team_id: [u8; MAX_SEATS],
-    pub team_known_mask: [u16; MAX_SEATS],
-    pub leader_seat: u8,
-    pub counters: [i32; MAX_COUNTERS],
+    pub partition_group: [u8; MAX_SEATS],
+    pub partition_known_mask: [u16; MAX_SEATS],
+    pub pivot_seat: u8,
 
-    // Play & point capture counters (drives Spring/Anti-Spring & 5/10/K trick points)
-    pub play_counts: [u16; MAX_SEATS],
-    pub captured_points: [i32; MAX_SEATS],
-    pub trick_points_acc: i32,
+    // Emit & score accumulators
+    pub emit_counts: [u16; MAX_SEATS],
+    pub captured_scores: [i32; MAX_SEATS],
+    pub staging_score_acc: i32,
 
-    pub phase_idx: u8,
+    // 5. Basic-Block Program Counter & Turn Scheduler State
+    pub block_pc: u8,
     pub pending_mode: PendingMode,
     pub current_seat: u8,
     pub step_dir: i8,
     pub consecutive_passes: u8,
 
-    // Auction & Redeal tracking
-    pub auction_highest_bid: u8,
+    // Auction block runtime state
+    pub auction_high_level: u8,
     pub auction_winner: i8,
     pub auction_turns_taken: u8,
-    pub auction_can_bid_mask: u16,
+    pub auction_active_mask: u16,
     pub redeal_count: u8,
 
-    // Tribute & Swap-Cards barrier tracking
-    pub tribute_giver: i8,
-    pub tribute_receiver: i8,
-    pub tribute_waiting_return: bool,
-    pub swap_picks: [[(u8, u8); 4]; MAX_SEATS],
-
-    // Simultaneous multiplier barrier tracking
+    // Simultaneous barrier runtime state (options or card rotation)
     pub barrier_pending_mask: u16,
     pub barrier_choices: [i16; MAX_SEATS],
     pub barrier_expose: [bool; MAX_SEATS],
+    pub rotate_picks: [[(u8, u8); 4]; MAX_SEATS],
 
-    // Priority claim window tracking
-    pub claim_source_seat: u8,
-    pub claim_tile_type: u8,
-    pub claim_pending_mask: u16,
-    pub claim_best_prio: u8,
-    pub claim_best_action: VmAction,
-    pub has_drawn_this_turn: bool,
+    // Priority interrupt window runtime state
+    pub interrupt_source_seat: u8,
+    pub interrupt_card_type: u8,
+    pub interrupt_pending_mask: u16,
+    pub interrupt_best_prio: u8,
+    pub interrupt_best_action: VmAction,
+    pub drawn_this_turn: bool,
 
     pub step_count: u16,
-    pub winner_team: i8,
+    pub winning_group: i8,
 }
 
 impl VmState {
     pub fn zeroed() -> Self {
         Self {
             num_cards: 0,
-            stock_cursor: 0,
-            stock_end: 0,
+            source_cursor: 0,
+            source_end: 0,
             instances: [CardInst::default(); MAX_CARDS],
             zone_counts: [[0; MAX_TYPES]; MAX_ZONES],
             zone_presence: [0; MAX_ZONES],
             zone_totals: [0; MAX_ZONES],
-            eff_power: [0; MAX_TYPES],
+            eff_rank: [0; MAX_TYPES],
             wild_mask: 0,
-            indicator_type_id: -1,
+            marker_type_id: -1,
             mem_slots: [MemPlaySlot::default(); MAX_MEM_SLOTS],
             money: MoneyLedger::zeroed(),
+            regs: [0; MAX_REGS],
             num_seats: 0,
             active_mask: 0,
             finished_mask: 0,
             finish_order: [0; MAX_SEATS],
             finish_count: 0,
-            team_id: [0; MAX_SEATS],
-            team_known_mask: [0; MAX_SEATS],
-            leader_seat: 0,
-            counters: [0; MAX_COUNTERS],
-            play_counts: [0; MAX_SEATS],
-            captured_points: [0; MAX_SEATS],
-            trick_points_acc: 0,
-            phase_idx: 0,
+            partition_group: [0; MAX_SEATS],
+            partition_known_mask: [0; MAX_SEATS],
+            pivot_seat: 0,
+            emit_counts: [0; MAX_SEATS],
+            captured_scores: [0; MAX_SEATS],
+            staging_score_acc: 0,
+            block_pc: 0,
             pending_mode: PendingMode::Sequential,
             current_seat: 0,
             step_dir: 1,
             consecutive_passes: 0,
-            auction_highest_bid: 0,
+            auction_high_level: 0,
             auction_winner: -1,
             auction_turns_taken: 0,
-            auction_can_bid_mask: 0,
+            auction_active_mask: 0,
             redeal_count: 0,
-            tribute_giver: -1,
-            tribute_receiver: -1,
-            tribute_waiting_return: false,
-            swap_picks: [[(0, 0); 4]; MAX_SEATS],
             barrier_pending_mask: 0,
             barrier_choices: [1; MAX_SEATS],
             barrier_expose: [false; MAX_SEATS],
-            claim_source_seat: 0,
-            claim_tile_type: 0,
-            claim_pending_mask: 0,
-            claim_best_prio: 0,
-            claim_best_action: VmAction::empty(ActionKind::Pass, 0),
-            has_drawn_this_turn: false,
+            rotate_picks: [[(0, 0); 4]; MAX_SEATS],
+            interrupt_source_seat: 0,
+            interrupt_card_type: 0,
+            interrupt_pending_mask: 0,
+            interrupt_best_prio: 0,
+            interrupt_best_action: VmAction::empty(ActionOp::Pass, 0),
+            drawn_this_turn: false,
             step_count: 0,
-            winner_team: -1,
+            winning_group: -1,
         }
     }
 
@@ -321,36 +313,29 @@ pub struct FosgEvent {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MidGameSnapshot {
     pub observer_seat: u8,
-    /// Exact `(type_id, count)` cards held in `observer_seat`'s hand.
-    pub observer_hand: Vec<(u8, u8)>,
-    /// Any publicly revealed cards known to still sit inside specific seats' hands (e.g. unplayed Taken landlord bonus cards or shown hand).
+    pub observer_private_cards: Vec<(u8, u8)>,
     #[serde(default)]
-    pub public_known_in_hands: Vec<(u8, Vec<(u8, u8)>)>,
-    /// Total remaining hand card count for each seat `0..num_seats`.
-    pub seat_hand_totals: Vec<u16>,
-    /// Publicly played/discarded cards on `ZONE_TABLE`.
+    pub public_known_in_private: Vec<(u8, Vec<(u8, u8)>)>,
+    pub seat_private_totals: Vec<u16>,
     #[serde(default)]
-    pub table_played: Vec<(u8, u8)>,
-    /// Open melds `(seat, Vec<(type_id, count)>)` on `zone_meld(seat)`.
+    pub public_zone_cards: Vec<(u8, u8)>,
     #[serde(default)]
-    pub open_melds: Vec<(u8, Vec<(u8, u8)>)>,
-    /// Unplayable dead pool count (e.g. 9 blind cards in 2p DouDiZhu).
+    pub seat_public_zones: Vec<(u8, Vec<(u8, u8)>)>,
     #[serde(default)]
-    pub dead_pool_count: u16,
-    /// Current `Money` balances per seat (optional; defaults to `rule.spec.money.initial_balance`).
+    pub aux1_hidden_count: u16,
     #[serde(default)]
     pub money_balances: Vec<i64>,
     pub global_mult: i32,
     #[serde(default)]
     pub seat_mult: Vec<i32>,
-    pub leader_seat: u8,
-    pub team_id: Vec<u8>,
+    pub pivot_seat: u8,
+    pub partition_group: Vec<u8>,
     pub current_seat: u8,
-    pub phase_idx: u8,
+    pub block_pc: u8,
     #[serde(default)]
-    pub last_play: Option<MemPlaySlot>,
+    pub active_subset: Option<MemPlaySlot>,
     #[serde(default)]
-    pub counters: Vec<(u8, i32)>,
+    pub regs: Vec<(u8, i32)>,
     #[serde(default)]
     pub seed: u64,
 }

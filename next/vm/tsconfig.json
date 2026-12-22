@@ -11,5 +11,5 @@
     "noEmit": true,
     "skipLibCheck": false
   },
-  "include": ["./unicard.d.ts", "./*.ts"]
+  "include": ["./stdlib/**/*.ts", "./games/**/*.ts"]
 }

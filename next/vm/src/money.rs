@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::ir::MAX_SEATS;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoneyRuleSpec {
     /// Default starting money per seat when not overridden by room/snapshot balances.
     #[serde(default = "default_initial_balance")]

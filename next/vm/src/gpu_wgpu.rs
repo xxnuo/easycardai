@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::compiler::CompiledRule;
 use crate::ir::{
-    ClimbingSettlementSpec, ClimbingTerminationSpec, MoneyMultTriggerSpec, PhaseSpec, TeamModeSpec,
+    BlockKind, LoopTerminationSpec, LoopTransferSpec, PartitionMode, ScaleTriggerSpec,
+    SubsetPatternKind,
 };
 
 #[repr(C)]
@@ -19,18 +20,18 @@ pub struct GpuRuleHeader {
     pub total_cards: u32,
     pub deal_per_seat: u32,
 
-    pub bonus_cards: u32,
-    pub dead_pool_cards: u32,
-    pub dead_wall_reserve: u32,
+    pub aux0_cards: u32,
+    pub aux1_cards: u32,
+    pub source_tail_reserve: u32,
     pub max_steps_guard: u32,
 
     pub loop_arch: u32,
-    pub team_mode: u32,
+    pub partition_mode: u32,
     pub allow_pass: u32,
     pub termination_mode: u32,
 
     pub has_auction: u32,
-    pub max_bid: u32,
+    pub max_level: u32,
     pub redeal_max: u32,
     pub mult_cap: u32,
 
@@ -40,11 +41,11 @@ pub struct GpuRuleHeader {
     pub max_payout: i32,
 
     pub base_stake: i32,
-    pub super_double_min_money: i32,
-    pub gang_instant_pay: i32,
-    pub max_winners: u32,
+    pub high_scale_min_money: i32,
+    pub quad_instant_stake: i32,
+    pub max_completions: u32,
 
-    pub bomb_min_count: u32,
+    pub tier_scale_min_len: u32,
     pub batch_episodes: u32,
     pub base_seed_lo: u32,
     pub base_seed_hi: u32,
@@ -394,32 +395,28 @@ fn build_gpu_rule_buffers(
     batch_episodes: u32,
     base_seed: u64,
 ) -> (GpuRuleHeader, [GpuCardMeta; 96], [u32; 256]) {
-    let mut init_counters = [0i32; 16];
-    for &(r, v) in &rule.spec.setup.init_counters {
+    let mut init_regs = [0i32; 16];
+    for &(r, v) in &rule.spec.setup.init_regs {
         if (r as usize) < 16 {
-            init_counters[r as usize] = v;
+            init_regs[r as usize] = v;
         }
     }
-    let wild_mask = rule.compute_base_wild_mask(&init_counters);
+    let wild_mask = rule.compute_base_wild_mask(&init_regs);
 
     let mut meta_arr = [GpuCardMeta::default(); 96];
     let mut deck_arr = [0u32; 256];
     let mut cursor = 0usize;
 
-    for c in &rule.spec.deck {
+    for c in &rule.spec.cards {
         let tid = c.id as usize;
         meta_arr[tid] = GpuCardMeta {
-            suit: c.suit as i32,
-            eff_power: rule.compute_static_eff_power(tid, &init_counters) as i32,
-            seq_coord0: c.seq_coords[0] as i32,
-            seq_coord1: c.seq_coords[1] as i32,
+            suit: c.group as i32,
+            eff_power: rule.compute_static_eff_rank(tid, &init_regs) as i32,
+            seq_coord0: c.coords[0] as i32,
+            seq_coord1: c.coords[1] as i32,
             init_count: c.count as u32,
-            is_wild: if (wild_mask & (1u128 << tid)) != 0 {
-                1
-            } else {
-                0
-            },
-            points: c.points as i32,
+            is_wild: u32::from((wild_mask & (1u128 << tid)) != 0),
+            points: c.score as i32,
             pad1: 0,
         };
         for _ in 0..c.count {
@@ -430,83 +427,88 @@ fn build_gpu_rule_buffers(
         }
     }
 
+    let mut tier_scale_min_len = 4u32;
+    for pat in &rule.spec.subset_patterns {
+        if let SubsetPatternKind::UniformTupleScale { min_len, .. } = pat.kind {
+            tier_scale_min_len = (min_len as u32).max(2);
+            break;
+        }
+    }
+
     let mut loop_arch = 0u32;
     let mut allow_pass = 1u32;
     let mut termination_mode = 0u32;
     let mut has_auction = 0u32;
-    let mut max_bid = 3u32;
+    let mut max_level = 3u32;
     let mut redeal_max = 0u32;
-    let mut super_double_min_money = -1i32;
+    let mut high_scale_min_money = -1i32;
     let mut base_stake = 10i32;
-    let mut gang_instant_pay = 0i32;
-    let mut max_winners = 1u32;
-    let mut has_spring = false;
-    let mut has_anti_spring = false;
+    let mut quad_instant_stake = 0i32;
+    let mut max_completions = 1u32;
+    let mut trig_zero_emits = false;
+    let mut trig_single_emit = false;
 
-    for ph in &rule.spec.phases {
-        match ph {
-            PhaseSpec::Auction1vRest {
-                max_bid: mb,
+    for blk in &rule.spec.blocks {
+        match &blk.kind {
+            BlockKind::SequentialAuction {
+                max_level: ml,
                 redeal_on_all_pass_max,
                 ..
             } => {
                 has_auction = 1;
-                max_bid = *mb as u32;
+                max_level = *ml as u32;
                 redeal_max = *redeal_on_all_pass_max as u32;
             }
-            PhaseSpec::SimultaneousMultiplier { options, .. } => {
-                super_double_min_money = options
+            BlockKind::SimultaneousOptions { options, .. } => {
+                high_scale_min_money = options
                     .iter()
-                    .find(|o| o.multiplier >= 4)
+                    .find(|o| o.scale_factor >= 4)
                     .map(|o| o.min_money.clamp(0, i32::MAX as i64) as i32)
                     .unwrap_or(0);
             }
-            PhaseSpec::ClimbingLoop {
+            BlockKind::SubsetCompareLoop {
                 allow_pass: ap,
-                mult_triggers,
+                scale_triggers,
                 termination,
-                settlement,
+                transfer,
                 ..
             } => {
                 loop_arch = 0;
-                allow_pass = if *ap { 1 } else { 0 };
+                allow_pass = u32::from(*ap);
                 termination_mode = match termination {
-                    ClimbingTerminationSpec::FirstSeatReachesThreshold { .. } => 0,
-                    ClimbingTerminationSpec::TeamCompleteFinish => 1,
+                    LoopTerminationSpec::FirstReachesThreshold { .. } => 0,
+                    LoopTerminationSpec::PartitionGroupAllFinished => 1,
                 };
-                for t in mult_triggers {
+                for t in scale_triggers {
                     match t {
-                        MoneyMultTriggerSpec::LeaderWinAndOpponentsZeroPlays { .. } => {
-                            has_spring = true
+                        ScaleTriggerSpec::PivotWonAndOthersZeroEmits { .. } => {
+                            trig_zero_emits = true;
                         }
-                        MoneyMultTriggerSpec::NonLeaderWinAndLeaderAtMostOnePlay { .. } => {
-                            has_anti_spring = true
+                        ScaleTriggerSpec::NonPivotWonAndPivotAtMostOneEmit { .. } => {
+                            trig_single_emit = true;
                         }
                     }
                 }
-                base_stake = match *settlement {
-                    ClimbingSettlementSpec::AsymmetricMultiplierZeroSum { base_score } => {
-                        base_score as i32
+                base_stake = match *transfer {
+                    LoopTransferSpec::PivotAsymmetricZeroSum { unit_stake } => unit_stake as i32,
+                    LoopTransferSpec::PartitionFinishOrder { both_top_stake, .. } => {
+                        both_top_stake as i32
                     }
-                    ClimbingSettlementSpec::PartnershipFinishOrder {
-                        double_down_points,
-                        ..
-                    } => double_down_points as i32,
-                    ClimbingSettlementSpec::CapturedPointDifferential { stake_per_point } => {
+                    LoopTransferSpec::CapturedScoreDiff { stake_per_point } => {
                         stake_per_point as i32
                     }
                 };
             }
-            PhaseSpec::DrawDiscardClaimLoop {
-                self_draw_points,
-                gang_instant_points,
-                max_winners: mw,
+            BlockKind::DrawInterruptLoop {
+                self_partition_stake,
+                quad_instant_stake: qis,
+                max_completions: mc,
                 ..
             } => {
                 loop_arch = 1;
-                base_stake = (*self_draw_points) as i32;
-                gang_instant_pay = (*gang_instant_points) as i32;
-                max_winners = (*mw).max(1) as u32;
+                base_stake = (*self_partition_stake) as i32;
+                quad_instant_stake = (*qis) as i32;
+                max_completions = (*mc).max(1) as u32;
             }
             _ => {}
         }
@@ -516,28 +518,28 @@ fn build_gpu_rule_buffers(
     let money_flags = (!m.allow_negative as u32)
         | ((m.cap_win_by_own_money as u32) << 1)
         | ((m.ante_to_pot as u32) << 2)
-        | ((has_spring as u32) << 3)
-        | ((has_anti_spring as u32) << 4);
+        | ((trig_zero_emits as u32) << 3)
+        | ((trig_single_emit as u32) << 4);
 
     let header = GpuRuleHeader {
         num_seats: rule.spec.num_seats as u32,
         num_types: rule.num_types as u32,
         total_cards: rule.total_cards as u32,
         deal_per_seat: rule.spec.setup.deal_per_seat as u32,
-        bonus_cards: rule.spec.setup.bonus_zone_cards as u32,
-        dead_pool_cards: rule.spec.setup.dead_pool_cards as u32,
-        dead_wall_reserve: rule.spec.setup.dead_wall_reserve as u32,
+        aux0_cards: rule.spec.setup.aux0_cards as u32,
+        aux1_cards: rule.spec.setup.aux1_cards as u32,
+        source_tail_reserve: rule.spec.setup.source_tail_reserve as u32,
         max_steps_guard: rule.spec.max_steps_guard as u32,
         loop_arch,
-        team_mode: match rule.spec.team_mode {
-            TeamModeSpec::FreeForAll => 0,
-            TeamModeSpec::FixedAlternating2Teams => 1,
-            TeamModeSpec::DynamicAuction1vRest => 2,
+        partition_mode: match rule.spec.partition_mode {
+            PartitionMode::Independent => 0,
+            PartitionMode::AlternatingPairs => 1,
+            PartitionMode::DynamicPivotVsRest => 2,
         },
         allow_pass,
         termination_mode,
         has_auction,
-        max_bid,
+        max_level,
         redeal_max,
         mult_cap: m.mult_cap.max(1) as u32,
         init_money: m.initial_balance.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
@@ -548,10 +550,10 @@ fn build_gpu_rule_buffers(
             .unwrap_or(i32::MAX as i64)
             .clamp(0, i32::MAX as i64) as i32,
         base_stake,
-        super_double_min_money,
-        gang_instant_pay,
-        max_winners,
-        bomb_min_count: 4,
+        high_scale_min_money,
+        quad_instant_stake,
+        max_completions,
+        tier_scale_min_len,
         batch_episodes,
         base_seed_lo: (base_seed & 0xFFFF_FFFF) as u32,
         base_seed_hi: (base_seed >> 32) as u32,

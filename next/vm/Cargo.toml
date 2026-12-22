@@ -1,8 +1,8 @@
 [package]
 name = "unicard-vm"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "Zero-prior universal fixed-deck card game VM with embedded TypeScript frontend, Money ledger & CPU SIMD + multi-GPU wgpu acceleration"
+description = "Zero-prior universal fixed-deck card game VM built on 5 pure first-class primitives (Card, Zone, Money, Pattern, Block) with external TypeScript stdlib"
 
 [[bin]]
 name = "unicard-vm"

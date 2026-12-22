@@ -1,13 +1,7 @@
-// Universal Zero-Prior Fixed-Deck Card IR + Money Ledger Compute Kernel (WGSL)
+// Universal Zero-Prior 5-Primitive Card VM Compute Kernel (WGSL)
 // Target Backend for Vulkan (Intel / AMD / NVIDIA / Adreno), Metal (Apple M1..M4), and DX12.
 //
-// Executes the lowered `Zone + Money + Pattern + Turn` IR package with full `Money` semantics:
-// - Opening `ante` (rake or pot) & `entry_cap` snapshot
-// - Auction all-pass `redeal_max` loop
-// - `Money.require(super_double_min_money)` conditional multiplier barrier
-// - Spring / Anti-Spring play-count multiplier triggers
-// - Instant Gang `Money` transfers & multi-winner bloody continuation (`max_winners`)
-// - Single-pass bilateral `Money` settlement (`max_payout` + 破产保护 + 防以小博大)
+// Executes lowered `Card + Zone + Money + Pattern + Block` bytecode with exact `Money` ledger semantics.
 
 struct GpuRuleHeader {
     num_seats: u32,
@@ -15,33 +9,32 @@ struct GpuRuleHeader {
     total_cards: u32,
     deal_per_seat: u32,
 
-    bonus_cards: u32,
-    dead_pool_cards: u32,
-    dead_wall_reserve: u32,
+    aux0_cards: u32,
+    aux1_cards: u32,
+    source_tail_reserve: u32,
     max_steps_guard: u32,
 
     loop_arch: u32,
-    team_mode: u32,
+    partition_mode: u32,
     allow_pass: u32,
     termination_mode: u32,
 
     has_auction: u32,
-    max_bid: u32,
+    max_level: u32,
     redeal_max: u32,
     mult_cap: u32,
 
-    // Lowered First-Class `Money` parameters
     init_money: i32,
     ante: i32,
-    money_flags: u32, // bit0=!allow_negative, bit1=cap_win_by_own_money, bit2=ante_to_pot, bit3=spring, bit4=anti_spring
+    money_flags: u32,
     max_payout: i32,
 
     base_stake: i32,
-    super_double_min_money: i32,
-    gang_instant_pay: i32,
-    max_winners: u32,
+    high_scale_min_money: i32,
+    quad_instant_stake: i32,
+    max_completions: u32,
 
-    bomb_min_count: u32,
+    tier_scale_min_len: u32,
     batch_episodes: u32,
     base_seed_lo: u32,
     base_seed_hi: u32,
@@ -403,7 +396,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         for (var s = 0u; s < 4u; s = s + 1u) {
             hand_totals[s] = 0u;
-            team_id[s] = select(s, s & 1u, rule.team_mode == 1u);
+            team_id[s] = select(s, s & 1u, rule.partition_mode == 1u);
         }
         cur = 0u;
         for (var s = 0u; s < n_seats; s = s + 1u) {
@@ -427,7 +420,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var turn = 0u; turn < n_seats; turn = turn + 1u) {
             let s = (leader + turn) % n_seats;
             steps = steps + 1u;
-            if (best_bid < rule.max_bid && (rng_next(&rng) & 1u) == 1u) {
+            if (best_bid < rule.max_level && (rng_next(&rng) & 1u) == 1u) {
                 best_bid = best_bid + 1u;
                 winner = s;
                 has_bidder = true;
@@ -442,7 +435,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var s = 0u; s < n_seats; s = s + 1u) {
             team_id[s] = select(1u, 0u, s == leader);
         }
-        for (var b = 0u; b < rule.bonus_cards; b = b + 1u) {
+        for (var b = 0u; b < rule.aux0_cards; b = b + 1u) {
             if (cur < tot) {
                 let tid = deck[cur];
                 add_hand_count(&hands, leader, tid, 1);
@@ -450,11 +443,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 cur = cur + 1u;
             }
         }
-        // Simultaneous Multiplier Barrier gated by `Money.require(super_double_min_money)`!
-        if (rule.super_double_min_money >= 0) {
+        if (rule.high_scale_min_money >= 0) {
             for (var s = 0u; s < n_seats; s = s + 1u) {
                 steps = steps + 1u;
-                let max_opt = select(2u, 3u, money_bal[s] >= rule.super_double_min_money);
+                let max_opt = select(2u, 3u, money_bal[s] >= rule.high_scale_min_money);
                 let pick = rng_bounded(&rng, max_opt);
                 seat_mult[s] = select(select(1, 2, pick == 1u), 4, pick == 2u);
             }
@@ -462,8 +454,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         break;
     }
 
-    cur = cur + rule.dead_pool_cards;
-    let stock_end = tot - min(tot - cur, rule.dead_wall_reserve);
+    cur = cur + rule.aux1_cards;
+    let stock_end = tot - min(tot - cur, rule.source_tail_reserve);
 
     var winner_team: i32 = -1;
     var cur_seat = leader;
@@ -495,7 +487,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         if (rng_bounded(&rng, num_cands) == 0u) {
                             chosen_tid = i32(t);
                             chosen_cnt = c;
-                            chosen_tier = select(0u, 1u, c >= rule.bomb_min_count);
+                            chosen_tier = select(0u, 1u, c >= rule.tier_scale_min_len);
                             chosen_key = card_meta[t].eff_power;
                         }
                     }
@@ -518,8 +510,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                             chosen_tier = 0u;
                             chosen_key = ep;
                         }
-                    } else if (c >= rule.bomb_min_count) {
-                        let btier = 1u + (c - rule.bomb_min_count);
+                    } else if (c >= rule.tier_scale_min_len) {
+                        let btier = 1u + (c - rule.tier_scale_min_len);
                         if (btier > last_tier || (btier == last_tier && ep > last_key)) {
                             num_cands = num_cands + 1u;
                             if (rng_bounded(&rng, num_cands) == 0u) {
@@ -609,7 +601,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 mult = min(rule.mult_cap, mult * 2u);
             }
 
-            if (rule.team_mode == 2u) {
+            if (rule.partition_mode == 2u) {
                 var stakes = array<i32, 4>(0, 0, 0, 0);
                 for (var s = 0u; s < n_seats; s = s + 1u) {
                     if (s != leader) {
@@ -631,7 +623,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var finished_mask = 0u;
         var win_count = 0u;
         var need_draw = true;
-        let max_w = max(1u, rule.max_winners);
+        let max_w = max(1u, rule.max_completions);
 
         while (steps < rule.max_steps_guard) {
             if (need_draw) {
@@ -732,10 +724,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     continue;
                 }
                 let hc = get_hand_count(&hands, resp, disc_t);
-                if (hc == 3u && cur < stock_end && rule.gang_instant_pay > 0) {
+                if (hc == 3u && cur < stock_end && rule.quad_instant_stake > 0) {
                     add_hand_count(&hands, resp, disc_t, -3);
                     hand_totals[resp] = hand_totals[resp] - 3u;
-                    gpu_money_transfer_edge(&money_bal, &money_cap, &money_delta, cur_seat, resp, rule.gang_instant_pay);
+                    gpu_money_transfer_edge(&money_bal, &money_cap, &money_delta, cur_seat, resp, rule.quad_instant_stake);
                     cur_seat = resp;
                     need_draw = true;
                     steps = steps + 1u;

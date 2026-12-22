@@ -1,42 +1,44 @@
 # 零游戏标签通用规则虚拟机（Zone-Multiset VM）与 Canonical IR 数学规范
 
-> 状态：阶段性设计定稿（v0.1 Draft）
+> 状态：阶段性设计定稿（v0.2 文献落地版，底层字节码与栈内存结构详参 [`03_vm_formal_theory_and_isa.md`](./03_vm_formal_theory_and_isa.md)）
 > 职责定位：**无需训练的纯确定性代码程序**（「牌桌合规裁判 + 0~9s 树搜索推演沙盘 + 自博弈发牌结算器」），严禁硬编码任何具体游戏的名称或专属分支。
+> 核心文献引用：本地 [`references/`](./references/README.md) 下的 `FOSG` (Kovařík et al., 2022)、`Belief-SG` (Morenville & Piette, 2024)、`RECYCLE/CardStock` (Bell & Goadrich, 2016)、`RBG` (Kowalski et al., 2018)、`Ludii-Card` (Verlaine & Piette, 2025) 与 `Valet` (Goadrich et al., 2026)。
 
 ---
 
 ## 1. 固定牌池粒子与严格守恒定律
 
 ### 1.1 二维/多维离散粒子多重集 $\mathcal{U}$
-系统不内置“黑桃”“红中”“大王”等概念。任何游戏的整副牌由输入牌表 $\mathcal{U}$ 定义：
+系统不内置“黑桃”“红中”“大王”等概念。任何游戏的整副牌由输入牌表 $\mathcal{U}$ 定义（规避 `Ludii` 32-bit 位集在 >32 种牌时退化为慢速动态列表的缺陷 [`2025_Verlaine_Piette_Introducing_Card_Games_in_Ludii.pdf`, §5.1.1]，统一采用原生 `u128` 牌种位掩码支持 $K \le 96$，并将「压制大小序 `base_power`」与「双端顺子连续坐标 `seq_coords`」解耦）：
 
 ```text
-CardDef := (type_id: u16, attrs: [i16; D], total_count: u8)
+CardDef := (type_id: u16, attr_suit: i16, base_power: i16, seq_coords: [i8; 2], points: i16, total_count: u8)
 ```
 
 - `type_id`：`0 .. K-1`（封闭连续编号，通常 $K \le 96$）；
-- `attrs`：离散整数属性向量（如 `attrs[0]` 表示门类/花色等价类，`attrs[1]` 表示基础序数，`attrs[2]` 表示牌面内禀分值如 `5/10/K` 分牌）；
-- **全域守恒不变量**：任意时刻 $t$，所有容器 $z \in \mathcal{Z}$ 内的粒子多重集向量之和恒等于常量 $\mathbf{u}$：
+- **全域守恒不变量**：任意时刻 $t$，所有物理容器 $z \in \mathcal{Z}$ 内的粒子多重集向量之和恒等于常量 $\mathbf{u}$（跨回合上下文引用另由不占物理配额的 `RECYCLE` 风格虚拟记忆槽 `MemSlots` 承载 [`2016_Bell_Goadrich_RECYCLE_CardStock.pdf`, §3.2.1]）：
   $$\sum_{z \in \mathcal{Z}} \mathbf{m}_z(t) \equiv \mathbf{u}$$
 
 ---
 
-## 2. 容器（Zones）与 `known_mask` 位图可见性
+## 2. 容器（Zones）、`FOSG` 位图可见性与 `Belief-SG` 演绎可行域
 
 ### 2.1 容器结构
-每个容器 $z \in \mathcal{Z}$ 由 `(zone_id, owner_seat: Option<u8>, ordering: Unordered | FIFO_Stack)` 定义，可承载任意游戏的牌山、手牌、底牌、弃牌河、副露区、吃墩得分牌堆或**整局不发的桌下盲废牌堆（如二人斗地主 9/17 张死牌池）**。
+每个物理容器 $z \in \mathcal{Z}$ 由 `(zone_id, owner_seat: Option<u8>, ordering: Unordered | FIFO_Stack)` 定义，可承载任意游戏的牌山、手牌、底牌、弃牌河、副露区、吃墩得分牌堆或**整局不发的桌下盲废牌堆（如二人斗地主 9/17 张死牌池）**。
 
-### 2.2 观察者位图 `known_mask`（解决局部非对称暗牌认知）
-容器中的每个粒子实例携带一个 $N$ 位无符号整数位图 `known_mask: u16`（第 $i$ 个二进制位为 `1` 当且仅当座位 $i$ 确切观察到了该粒子实例的 `type_id`）：
+### 2.2 观察者位图 `known_mask` 与可行域位掩码 `public_feasible`
+严格对齐 **FOSG 子集分解观测理论** $(O_P)_{P \subseteq \mathcal{N}}$ [`2022_Kovarik_Lanctot_FOSG_Factored_Observation_Stochastic_Games.pdf`, §2.2 Footnote 8 & Theorem 3.10] 与 **Belief-SG 内建状态估计模型** [`2024_Morenville_Piette_Belief_Stochastic_Game.pdf`, §3.1]，每个物理粒子实例同时携带：
+1. **`known_mask: u16`**：第 $i$ 位为 `1` 当且仅当座位 $i$ 确切观察到了该粒子实例的 `type_id`；
+2. **`public_feasible: u128`**：公共确定性可行牌种位掩码（初始由牌背标签 `back_tag` 设定，当玩家触发断门垫牌或必管局 `Pass` 等否定前置条件分支时，由 VM 自动位与抹零被排除的牌种位，彻底解决 `Valet 2026` 实测指出的仅按静态可见性采样导致 MCTS 失效的痛点 [`2026_Goadrich_Morenville_Piette_Valet_Card_Games_Testbed.pdf`, Table 2 & §3.4]）：
 
-| 典型博弈场景 | `known_mask` 二进制示例（以 4 人局为例） | 物理含义 |
+| 典型博弈场景 | `known_mask`（4 人局示例） | 物理与信息含义 |
 | --- | --- | --- |
-| 未摸牌山 / 二人场桌下盲废牌堆 / 炸金花闷牌 | `0b0000` | 全场无人知晓具体牌面（但所有人知晓该容器当前总张数） |
-| 座位 0 的常规私有手牌 / 庄家 0 暗扣的底牌 | `0b0001` | 仅座位 0 知晓具体身份，其余座位仅见数量 |
-| **换三张 / 进贡还贡**（座位 0 暗传给座位 1 的牌） | `0b0011` | 牌已在座位 1 手中，**座位 0 和 1 均确切知晓这几张牌，但座位 2、3 不知晓** |
-| 桌面公开出牌 / 副露 / 座位 2 开启「明牌 ×5」 | `0b1111` | 全员公开可见 |
+| 未摸牌山 / 二人场桌下盲废牌堆 / 炸金花闷牌 | `0b0000` | 全场无人知晓具体牌面（但 `public_feasible` 持续受牌背与演绎约束收缩） |
+| 座位 0 的常规私有手牌 / 庄家 0 暗扣的底牌 | `0b0001` | 仅座位 0 知晓具体身份，其余座位仅见数量与可行域 |
+| **换三张 / 进贡还贡**（座位 0 暗传给座位 1 的牌） | `0b0011` | 牌已在座位 1 手中，**座位 0 和 1 均确切知晓（FOSG 子集共同知识），座位 2、3 不知晓** |
+| 桌面公开出牌 / 明底牌入地主手（`Taken`）/ 明牌 ×5 | `0b1111` | 全员公开可见（即使并入暗手牌，在未显式洗混前 `known_mask` 保持全 1 自动记牌） |
 
-- **信息集投影算子 `Observe(State, seat=i)`**：通用虚拟机向座位 $i$ 暴露信息集时，自动将所有 `(known_mask & (1 << i)) == 0` 的粒子抹除 `type_id`、仅聚合为对应隐藏容器的未知容量计数，从根源上通过防作弊校验（Anti-Cheating Guarantee）。
+- **信息集投影算子 `Observe(State, seat=i)`**：通用虚拟机向座位 $i$ 暴露信息集时，自动将所有 `(known_mask & (1 << i)) == 0` 的粒子抹除 `type_id`，仅暴露容器未知容量计数与 `public_feasible` 硬可行域，从根源上通过防作弊校验（Anti-Cheating Guarantee）。
 
 ---
 

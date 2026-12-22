@@ -22,3 +22,7 @@ logs/
 wandb/
 dist/
 data/
+
+# Rust / Native VM Build Artifacts
+target/
+next/vm/target/

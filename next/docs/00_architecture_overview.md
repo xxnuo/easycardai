@@ -1,10 +1,12 @@
 # EasyCardAI Next (`UniCard`) — 阶段性架构决策总纲
 
-> 状态：阶段性设计共识已锁定（v0.1 Draft）
+> 状态：阶段性设计共识已锁定（v0.2 文献落地版）
 > 目录：`easycardai/next/docs/`
-> 配套详细规范：
-> - [`01_universal_rule_vm_spec.md`](./01_universal_rule_vm_spec.md)：零游戏标签通用规则虚拟机（Zone-Multiset VM）与规则规范化编译
+> 配套详细规范与本地文献库：
+> - [`01_universal_rule_vm_spec.md`](./01_universal_rule_vm_spec.md)：零游戏标签通用规则虚拟机（Zone-Multiset VM）与规则规范化编译概念模型
 > - [`02_unicardlm_and_search_spec.md`](./02_unicardlm_and_search_spec.md)：尺寸无关因果世界模型（UniCardLM）、训练范式与 0~9s 贝叶斯信息集搜索
+> - [`03_vm_formal_theory_and_isa.md`](./03_vm_formal_theory_and_isa.md)：基于 `FOSG` / `Belief-SG` / `RECYCLE` / `RBG` / `Valet` 的 VM 形式化理论、栈内存布局与 24 条字节码 ISA
+> - [`references/README.md`](./references/README.md)：已下载归档于本地 `references/` 的 11 篇核心理论论文全文索引与落地映射表
 
 ---
 

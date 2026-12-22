@@ -1,0 +1,692 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>UniCard-VM v0.2 可视化调试与异构基准查看器</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-alt: #1c2330;
+    --border: #2f3746;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #3fb950;
+    --blue: #58a6ff;
+    --amber: #d29922;
+    --red: #f85149;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans CJK SC", monospace;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 15px;
+  }
+  .badge {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: #212836;
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .badge.ok { background: rgba(63,185,80,0.15); border-color: var(--accent); color: #56d364; }
+  .badge.warn { background: rgba(210,153,34,0.15); border-color: var(--amber); color: #e3b341; }
+  .badge.pub { background: rgba(88,166,255,0.18); border-color: var(--blue); color: #79c0ff; }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+  }
+  select, input, button, textarea {
+    background: #0d1117;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-size: 12px;
+    font-family: inherit;
+  }
+  button {
+    cursor: pointer;
+    background: #21262d;
+    font-weight: 600;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button:hover { background: #30363d; border-color: #8b949e; }
+  button.primary { background: #238636; border-color: #2ea043; color: #fff; }
+  button.primary:hover { background: #2ea043; }
+  button.blue { background: #1f6feb; border-color: #388bfd; color: #fff; }
+  button.blue:hover { background: #388bfd; }
+  .layout {
+    display: grid;
+    grid-template-columns: 1fr 380px;
+    gap: 12px;
+    padding: 12px 16px;
+    max-width: 1740px;
+    margin: 0 auto;
+  }
+  @media (max-width: 1120px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+  .card-box {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 11px 13px;
+    margin-bottom: 12px;
+  }
+  .box-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-weight: 700;
+    font-size: 13px;
+    margin-bottom: 8px;
+    color: #c9d1d9;
+  }
+  .meta-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+    gap: 8px;
+  }
+  .kv {
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 9px;
+  }
+  .kv .k { font-size: 11px; color: var(--muted); }
+  .kv .v { font-size: 13px; font-weight: 700; margin-top: 2px; }
+  .seat-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 10px;
+  }
+  .seat-panel {
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+  }
+  .seat-panel.active-turn {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px rgba(63, 185, 80, 0.35);
+  }
+  .cards-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 7px;
+  }
+  .playing-card {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-width: 38px;
+    padding: 4px 6px;
+    border-radius: 5px;
+    background: #f0f4f8;
+    color: #111827;
+    font-weight: 700;
+    font-size: 12px;
+    border: 1px solid #94a3b8;
+    user-select: none;
+  }
+  .playing-card.suit-red { color: #dc2626; }
+  .playing-card.suit-black { color: #0f172a; }
+  .playing-card.suit-tile-wan { background: #fff7ed; color: #b91c1c; border-color: #fdba74; }
+  .playing-card.suit-tile-tong { background: #eff6ff; color: #1d4ed8; border-color: #93c5fd; }
+  .playing-card.suit-tile-tiao { background: #f0fdf4; color: #15803d; border-color: #86efac; }
+  .playing-card.suit-honour { background: #faf5ff; color: #6d28d9; border-color: #d8b4fe; }
+  .playing-card.hidden-card {
+    background: #232c3d;
+    color: #94a3b8;
+    border: 1px dashed #475569;
+  }
+  .playing-card.is-wild {
+    outline: 2px solid #f85149;
+    background: #fff1f2;
+  }
+  .playing-card.is-pub-hand {
+    box-shadow: 0 0 0 2px #388bfd;
+  }
+  .card-sub {
+    font-size: 9px;
+    font-weight: 600;
+    opacity: 0.78;
+    margin-top: 1px;
+  }
+  .actions-list {
+    max-height: 360px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .action-btn {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    text-align: left;
+    padding: 6px 9px;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .action-btn:hover {
+    border-color: var(--blue);
+    background: #232c3b;
+  }
+  .log-list {
+    max-height: 210px;
+    overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .log-item {
+    padding: 4px 6px;
+    border-radius: 4px;
+    background: #11161f;
+    border-left: 3px solid var(--blue);
+  }
+  .bench-bar-row {
+    margin-top: 8px;
+    padding: 7px 9px;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .bench-bar-row.winner {
+    border-color: var(--accent);
+  }
+  .bar-track {
+    width: 100%;
+    height: 8px;
+    background: #0d1117;
+    border-radius: 4px;
+    margin-top: 5px;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #2ea043, #58a6ff);
+  }
+  #jsonDrawer { display: none; margin-bottom: 12px; }
+  #ruleJsonArea {
+    width: 100%;
+    height: 240px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>🃏 UniCard-VM v0.2 (Zone · Money · Pattern · Turn)</span>
+    <span id="hwSummaryBadge" class="badge">硬件探测中...</span>
+    <span id="conservationBadge" class="badge ok">守恒: --</span>
+  </div>
+  <div class="controls">
+    <label>规则样例:</label>
+    <select id="presetSelect"></select>
+    <label>自定义各家Money:</label>
+    <input id="balancesInput" type="text" placeholder="如: 1800,400,9000 (留空默认)" style="width:155px" />
+    <label>Seed:</label>
+    <input id="seedInput" type="number" value="42" style="width:76px" />
+    <button class="primary" onclick="initEpisode(false)">重开对局</button>
+    <button onclick="randomSeedInit()">随机Seed</button>
+    <button onclick="toggleJsonDrawer()">JSON规则</button>
+    <label>视角:</label>
+    <select id="viewSelect" onchange="changeObserver()"></select>
+  </div>
+</header>
+
+<div class="layout">
+  <main>
+    <div id="jsonDrawer" class="card-box">
+      <div class="box-title">
+        <span>声明式 RuleSpec JSON 前端（编译经 Pass1 校验 -> Pass2 Canonical -> Pass3 Lowered IR）</span>
+        <div style="display:flex;gap:6px;">
+          <button class="blue" onclick="initEpisode(true)">编译并运行 JSON</button>
+          <button onclick="toggleJsonDrawer()">收起</button>
+        </div>
+      </div>
+      <textarea id="ruleJsonArea" spellcheck="false"></textarea>
+    </div>
+
+    <div class="card-box">
+      <div class="box-title">
+        <span id="ruleTitleText">规则加载中...</span>
+        <span id="moneyModeBadge" class="badge pub">Money: --</span>
+      </div>
+      <div id="loweredIrBar" style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;"></div>
+      <div class="meta-grid" id="stateMetaGrid"></div>
+    </div>
+
+    <div class="card-box">
+      <div class="box-title">
+        <span>各座位状态（Zone 手牌 / Money 余额与防以小博大上限 / 可见性与可行域）</span>
+        <button onclick="resampleCheck()">🎲 IS-MCTS 隐牌重采样检验</button>
+      </div>
+      <div id="resampleNotice" style="display:none;margin-bottom:8px;padding:6px 10px;border-radius:6px;background:rgba(63,185,80,0.14);border:1px solid var(--accent);color:#7ee787;font-size:12px;"></div>
+      <div class="seat-grid" id="seatsContainer"></div>
+    </div>
+
+    <div class="card-box">
+      <div class="box-title">
+        <span>公共容器区 & 实盘物理牌反向识别 / 百搭消歧测试 (`Pattern.parse_played_cards`)</span>
+        <span id="zonesCountText" class="badge">Stock: 0</span>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;margin-bottom:9px;">
+        <input id="parseInput" type="text" placeholder="输入物理牌空格分隔，例如掼蛋: ♥7 ♠7 ♣7 ♦8 ♠8 或 ♠5 ♠6 ♥7 ♠8 ♠9" style="flex:1;" />
+        <button class="blue" onclick="runParseCards()">反向解析牌型</button>
+      </div>
+      <div id="parseResultBox" style="display:none;margin-bottom:9px;padding:6px 9px;border-radius:6px;background:#111827;border:1px solid var(--blue);font-size:12px;"></div>
+      <div id="publicZonesContainer"></div>
+    </div>
+
+    <div class="card-box">
+      <div class="box-title">
+        <span>⚡ 多后端异构加速压测（CPU SIMD vs GPU vs CPU+GPU 同时加速自动择优）</span>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <select id="benchEpisodes">
+            <option value="2048">2,048 局</option>
+            <option value="8192">8,192 局</option>
+            <option value="16384" selected>16,384 局</option>
+          </select>
+          <button class="blue" id="benchBtn" onclick="runBenchmark()">运行全设备压测</button>
+        </div>
+      </div>
+      <div id="benchResultArea" style="color:var(--muted);font-size:12px;">
+        点击「运行全设备压测」实测本机单核、多核 SIMD、全部硬件 GPU 及 CPU+GPU 协同吞吐（含完整 Money 结算）。
+      </div>
+    </div>
+  </main>
+
+  <aside>
+    <div class="card-box">
+      <div class="box-title">
+        <span>执行控制 & 合法动作 (<span id="legalCount">0</span>)</span>
+        <div style="display:flex;gap:5px;">
+          <button onclick="undoStep()">↩ 撤销</button>
+          <button class="primary" onclick="autoStep(1)">单步</button>
+          <button onclick="autoStep(20)">+20步</button>
+          <button class="blue" onclick="autoStep(500)">打到底</button>
+        </div>
+      </div>
+      <div class="actions-list" id="actionsContainer"></div>
+    </div>
+
+    <div class="card-box">
+      <div class="box-title">
+        <span>状态转移与 Money 结算日志</span>
+        <span id="undoDepthBadge" class="badge">可撤销: 0 步</span>
+      </div>
+      <div class="log-list" id="logContainer"></div>
+    </div>
+  </aside>
+</div>
+
+<script>
+let presetsMap = {};
+let currentNumSeats = 3;
+
+async function apiPost(path, body) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) {
+    const t = await res.text();
+    throw new Error(t || ('HTTP ' + res.status));
+  }
+  return await res.json();
+}
+
+function getObserverParam() {
+  const val = document.getElementById('viewSelect').value;
+  return val === 'god' ? null : parseInt(val, 10);
+}
+
+function parseCustomBalances() {
+  const raw = document.getElementById('balancesInput').value.trim();
+  if (!raw) return null;
+  const nums = raw.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !Number.isNaN(n));
+  return nums.length > 0 ? nums : null;
+}
+
+function rebuildViewSelect(numSeats, activeVal) {
+  const sel = document.getElementById('viewSelect');
+  const prev = activeVal !== undefined ? activeVal : sel.value;
+  sel.innerHTML = '';
+  const optGod = document.createElement('option');
+  optGod.value = 'god';
+  optGod.textContent = '👁 上帝全知视角';
+  sel.appendChild(optGod);
+  for (let s = 0; s < numSeats; s++) {
+    const o = document.createElement('option');
+    o.value = String(s);
+    o.textContent = `🔒 座位 ${s} 信息集视角`;
+    sel.appendChild(o);
+  }
+  if ([...sel.options].some(o => o.value === String(prev))) {
+    sel.value = String(prev);
+  } else {
+    sel.value = 'god';
+  }
+}
+
+function cardCssClass(c) {
+  if (!c.known) return 'playing-card hidden-card';
+  let cls = 'playing-card';
+  if (c.label.includes('万')) cls += ' suit-tile-wan';
+  else if (c.label.includes('筒')) cls += ' suit-tile-tong';
+  else if (c.label.includes('条')) cls += ' suit-tile-tiao';
+  else if (['东','南','西','北','中','发','白'].includes(c.label)) cls += ' suit-honour';
+  else if (c.label.includes('♥') || c.label.includes('♦') || c.label === '大王') cls += ' suit-red';
+  else cls += ' suit-black';
+  if (c.is_wild) cls += ' is-wild';
+  if (c.is_public_known_in_hand) cls += ' is-pub-hand';
+  return cls;
+}
+
+function renderCardHtml(c) {
+  const tags = [];
+  if (c.is_wild) tags.push('配');
+  if (c.is_public_known_in_hand) tags.push('明');
+  if (!c.known) tags.push(`可行:${c.feasible_count}`);
+  const sub = tags.length ? `<span class="card-sub">${tags.join('·')}</span>` : '';
+  return `<div class="${cardCssClass(c)}" title="inst=#${c.inst_idx} mask=0b${c.known_mask.toString(2)} feasible=${c.feasible_count}">
+    <span>${c.label}</span>${sub}
+  </div>`;
+}
+
+function renderSnapshot(snap) {
+  const obs = snap.observation;
+  const rep = snap.compile_report;
+  if (rep.num_seats !== currentNumSeats) {
+    currentNumSeats = rep.num_seats;
+    rebuildViewSelect(currentNumSeats, obs.observer_seat === null ? 'god' : String(obs.observer_seat));
+  }
+
+  document.getElementById('ruleTitleText').textContent = rep.title;
+  document.getElementById('moneyModeBadge').textContent = `💰 Money: ${rep.money_mode_summary}`;
+  document.getElementById('loweredIrBar').innerHTML = (rep.lowered_ir_ops || [])
+    .map(op => `<span class="badge">${op}</span>`)
+    .join(' <span style="color:var(--muted)">→</span> ');
+
+  const cBadge = document.getElementById('conservationBadge');
+  if (obs.conservation_ok) {
+    cBadge.className = 'badge ok';
+    cBadge.textContent = `粒子守恒: OK (${rep.total_cards}张)`;
+  } else {
+    cBadge.className = 'badge warn';
+    cBadge.textContent = '粒子守恒异常!';
+  }
+  document.getElementById('undoDepthBadge').textContent = `可撤销: ${snap.undo_depth} 步`;
+
+  const lastPlayStr = obs.mem_last_play.occupied
+    ? `座位${obs.mem_last_play.owner_seat} · T${obs.mem_last_play.tier} · Key=${obs.mem_last_play.primary_key} (${obs.mem_last_play.card_count}张)`
+    : '空 (自由领出)';
+  const winnerStr = obs.winner_team >= 0
+    ? `队伍 ${obs.winner_team} 胜`
+    : (obs.pending_mode === 'Terminal' ? '流局 / 已查叫' : '进行中');
+
+  const metaItems = [
+    ['阶段 / 调度器', `Stage #${obs.phase_idx} · ${obs.pending_mode}`],
+    ['当前行动 / 重发次数', `${obs.pending_mode === 'Terminal' ? '终局' : '座位 ' + obs.current_seat} · 重发 ${obs.redeal_count} 次`],
+    ['步数 / 全局倍率', `${obs.step_count} 步 · 全局 x${obs.global_mult}`],
+    ['Money 底池 / 台费', `Pot: ${obs.money_pot} | 已扣台费: ${obs.money_rake}`],
+    ['终局状态 / 指示牌', `${winnerStr}${obs.indicator_label ? ' · 翻牌:' + obs.indicator_label : ''}`],
+    ['记忆槽 LAST_PLAY', lastPlayStr],
+    ['余牌 / 盲废牌堆', `Stock: ${obs.stock_remaining} | 盲废牌: ${obs.dead_pool_count}`],
+    ['寄存器 C[0..2]', `[${obs.counters.slice(0,3).join(', ')}]`],
+  ];
+  document.getElementById('stateMetaGrid').innerHTML = metaItems
+    .map(([k, v]) => `<div class="kv"><div class="k">${k}</div><div class="v">${v}</div></div>`)
+    .join('');
+
+  const seatsHtml = obs.seats.map(s => {
+    const isTurn = obs.pending_mode !== 'Terminal' && obs.current_seat === s.seat;
+    const bal = obs.money_balance[s.seat];
+    const cap = obs.money_entry_cap[s.seat];
+    const delta = obs.money_net_delta[s.seat];
+    const deltaStr = delta > 0 ? `+${delta}` : `${delta}`;
+    const plays = obs.play_counts[s.seat];
+    const meldsHtml = s.open_meld_cards.length > 0
+      ? `<div style="margin-top:6px;font-size:11px;color:var(--muted);">明副露 / 吃碰杠区:</div>
+         <div class="cards-wrap">${s.open_meld_cards.map(renderCardHtml).join('')}</div>`
+      : '';
+    const elimHtml = s.deduced_eliminated_labels.length > 0
+      ? `<div style="margin-top:6px;font-size:11px;color:#e3b341;">演绎已排除: ${s.deduced_eliminated_labels.join(', ')}</div>`
+      : '';
+    return `<div class="seat-panel ${isTurn ? 'active-turn' : ''}">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px;">
+        <div>
+          <strong>座位 ${s.seat}</strong>
+          <span class="badge">队 ${s.team === 255 ? '待定' : s.team}</span>
+          <span class="badge">x${obs.seat_mult[s.seat]}</span>
+          <span class="badge">出手 ${plays} 次</span>
+          ${isTurn ? '<span class="badge ok">行动中</span>' : ''}
+        </div>
+        <div style="font-size:12px;">
+          手牌: <strong>${s.hand_count}</strong> | 💰 <strong>${bal}</strong> (${deltaStr} · 赢上限:${cap})
+        </div>
+      </div>
+      <div class="cards-wrap">${s.hand_cards.map(renderCardHtml).join('') || '<span style="color:var(--muted);font-size:12px;">(已出完)</span>'}</div>
+      ${meldsHtml}
+      ${elimHtml}
+    </div>`;
+  }).join('');
+  document.getElementById('seatsContainer').innerHTML = seatsHtml;
+
+  document.getElementById('zonesCountText').textContent =
+    `底牌: ${obs.bonus_cards.length} | 桌面: ${obs.table_cards.length} | 未明牌种: ${obs.unknown_type_pool.length}`;
+
+  let pubHtml = '';
+  if (obs.bonus_cards.length > 0) {
+    pubHtml += `<div style="margin-bottom:8px;"><span style="color:var(--muted);font-size:12px;">底牌区 (ZONE_BONUS):</span>
+      <div class="cards-wrap">${obs.bonus_cards.map(renderCardHtml).join('')}</div></div>`;
+  }
+  pubHtml += `<div style="margin-bottom:8px;"><span style="color:var(--muted);font-size:12px;">桌面公共出牌/舍牌区 (最近 36 张):</span>
+    <div class="cards-wrap">${obs.table_cards.slice(-36).map(renderCardHtml).join('') || '<span style="color:var(--muted)">暂无</span>'}</div></div>`;
+
+  if (obs.observer_seat !== null) {
+    const poolBadges = obs.unknown_type_pool
+      .map(([tid, lbl, cnt]) => `<span class="badge">${lbl} ×${cnt}</span>`)
+      .join(' ');
+    pubHtml += `<div style="margin-top:8px;"><span style="color:var(--muted);font-size:12px;">当前视角未知牌池严格守恒统计:</span>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:5px;">${poolBadges || '全部明知'}</div></div>`;
+  }
+  document.getElementById('publicZonesContainer').innerHTML = pubHtml;
+
+  document.getElementById('legalCount').textContent = snap.legal_actions.length;
+  document.getElementById('actionsContainer').innerHTML = snap.legal_actions
+    .map(a => `<button class="action-btn" onclick="stepAction(${a.index})">
+      <span><strong>#${a.index}</strong> [座${a.actor}] ${a.label}</span>
+      <span class="badge">T${a.tier}·B${a.macro_bucket}</span>
+    </button>`)
+    .join('') || '<div style="color:var(--muted);padding:8px;">已终局，可查看各家 Money 结算明细或点上方「重开对局」。</div>';
+
+  document.getElementById('logContainer').innerHTML = snap.events
+    .slice().reverse()
+    .map(e => `<div class="log-item">[Step ${e.step}] ${e.text}</div>`)
+    .join('') || '<div style="color:var(--muted)">尚无记录</div>';
+}
+
+async function loadPresets() {
+  const res = await fetch('/api/presets');
+  const data = await res.json();
+  const hw = data.hardware;
+  const gpuNames = hw.gpus.length > 0 ? hw.gpus.map(g => `${g.name} (${g.backend})`).join(' + ') : '无GPU';
+  document.getElementById('hwSummaryBadge').textContent =
+    `CPU: ${hw.cpu_threads}T ${hw.cpu_simd} | GPU: ${gpuNames}`;
+
+  const sel = document.getElementById('presetSelect');
+  sel.innerHTML = '';
+  data.presets.forEach(p => {
+    presetsMap[p.key] = p.spec_json;
+    const o = document.createElement('option');
+    o.value = p.key;
+    o.textContent = p.title;
+    sel.appendChild(o);
+  });
+  sel.onchange = () => {
+    document.getElementById('ruleJsonArea').value = presetsMap[sel.value] || '';
+    initEpisode(false);
+  };
+  document.getElementById('ruleJsonArea').value = presetsMap[sel.value] || '';
+  await initEpisode(false);
+}
+
+async function initEpisode(useCustomJson) {
+  document.getElementById('resampleNotice').style.display = 'none';
+  const key = document.getElementById('presetSelect').value;
+  const seed = parseInt(document.getElementById('seedInput').value || '42', 10);
+  if (!useCustomJson) {
+    document.getElementById('ruleJsonArea').value = presetsMap[key] || '';
+  }
+  try {
+    const snap = await apiPost('/api/init', {
+      preset_key: useCustomJson ? null : key,
+      custom_spec_json: useCustomJson ? document.getElementById('ruleJsonArea').value : null,
+      custom_balances: parseCustomBalances(),
+      seed: seed,
+      observer_seat: getObserverParam()
+    });
+    renderSnapshot(snap);
+  } catch (e) {
+    alert('规则编译或初始化失败: ' + e.message);
+  }
+}
+
+function randomSeedInit() {
+  document.getElementById('seedInput').value = Math.floor(Math.random() * 1000000);
+  initEpisode(false);
+}
+
+function toggleJsonDrawer() {
+  const d = document.getElementById('jsonDrawer');
+  d.style.display = d.style.display === 'block' ? 'none' : 'block';
+}
+
+async function changeObserver() {
+  const snap = await apiPost('/api/observe', { observer_seat: getObserverParam() });
+  renderSnapshot(snap);
+}
+
+async function stepAction(idx) {
+  const snap = await apiPost('/api/step', { action_index: idx, observer_seat: getObserverParam() });
+  renderSnapshot(snap);
+}
+
+async function autoStep(count) {
+  const snap = await apiPost('/api/auto_step', { count: count, observer_seat: getObserverParam() });
+  renderSnapshot(snap);
+}
+
+async function undoStep() {
+  const snap = await apiPost('/api/undo', { observer_seat: getObserverParam() });
+  renderSnapshot(snap);
+}
+
+async function resampleCheck() {
+  const obs = getObserverParam();
+  const seat = obs === null ? 0 : obs;
+  const res = await apiPost('/api/resample', { seat: seat });
+  const box = document.getElementById('resampleNotice');
+  box.style.display = 'block';
+  box.textContent = `✅ 座位 ${seat} 隐牌重采样校验通过：锁定已知牌 ${res.locked_known_cards} 张，重分配未知牌 ${res.resampled_unknown_cards} 张，粒子守恒=${res.conservation_ok}，可行域零违例=${res.feasibility_respected}`;
+}
+
+async function runParseCards() {
+  const txt = document.getElementById('parseInput').value.trim();
+  const box = document.getElementById('parseResultBox');
+  box.style.display = 'block';
+  if (!txt) {
+    box.textContent = '请先输入牌面标签（空格分隔）';
+    return;
+  }
+  const res = await apiPost('/api/parse_cards', { cards_text: txt });
+  if (!res.parsed_candidates || res.parsed_candidates.length === 0) {
+    box.textContent = '❌ 当前规则下这组物理牌不构成任何合法牌型';
+  } else {
+    box.innerHTML = '✅ 合法反向识别候选（按压制优先级排序）：<br/>' +
+      res.parsed_candidates.map((c, i) => `<strong>[${i}]</strong> ${c}`).join('<br/>');
+  }
+}
+
+async function runBenchmark() {
+  const btn = document.getElementById('benchBtn');
+  const eps = parseInt(document.getElementById('benchEpisodes').value, 10);
+  btn.disabled = true;
+  btn.textContent = '压测中...';
+  const area = document.getElementById('benchResultArea');
+  area.innerHTML = '正在依次压测 CPU 1T、CPU 多核 SIMD、各硬件 GPU 与 CPU+GPU 同时异构执行...';
+  try {
+    const rep = await apiPost('/api/bench', { episodes: eps });
+    const maxSps = Math.max(...rep.records.map(r => r.steps_per_sec), 1);
+    const rows = rep.records.map(r => {
+      const isWin = r.backend_label === rep.selected_optimal_backend;
+      const pct = Math.max(2, Math.round((r.steps_per_sec / maxSps) * 100));
+      const shares = r.device_shares.map(([n, c]) => `${n}: ${c}局`).join(' + ');
+      return `<div class="bench-bar-row ${isWin ? 'winner' : ''}">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <div><strong>${r.backend_label}</strong> ${isWin ? '<span class="badge ok">🏆 最优后端</span>' : ''}</div>
+          <div><strong>${(r.steps_per_sec / 1e6).toFixed(2)} M steps/s</strong>
+            <span style="color:var(--muted);margin-left:6px;">(${Math.round(r.episodes_per_sec).toLocaleString()} 局/s · ${r.elapsed_ms.toFixed(1)} ms)</span>
+          </div>
+        </div>
+        <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+        <div style="font-size:11px;color:var(--muted);margin-top:4px;">负载分担: ${shares}</div>
+      </div>`;
+    }).join('');
+    area.innerHTML = `<div style="margin-bottom:6px;color:var(--text);">
+      规则: <strong>${rep.rule_title}</strong> | 自动锁定: <strong style="color:#56d364">${rep.selected_optimal_backend}</strong>
+      | 单核加速比: <strong>${rep.speedup_vs_single_core.toFixed(2)}x</strong>
+    </div>${rows}`;
+  } catch (e) {
+    area.innerHTML = '压测出错: ' + e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '运行全设备压测';
+  }
+}
+
+loadPresets();
+</script>
+</body>
+</html>

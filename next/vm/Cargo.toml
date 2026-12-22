@@ -1,0 +1,27 @@
+[package]
+name = "unicard-vm"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-prior universal fixed-deck card game bytecode VM with CPU SIMD + multi-GPU wgpu heterogeneous acceleration"
+
+[[bin]]
+name = "unicard-vm"
+path = "src/main.rs"
+
+[lib]
+name = "unicard_vm"
+path = "src/lib.rs"
+
+[dependencies]
+bytemuck = { version = "1.21", features = ["derive", "min_const_generics"] }
+pollster = "0.4"
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+wgpu = "24.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

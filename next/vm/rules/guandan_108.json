@@ -1,0 +1,992 @@
+{
+  "title": "掼蛋 (108张 · 2v2对家 · 打7 · ♥7逢人配 · 进还贡/抗贡 · 同花顺压五炸)",
+  "num_seats": 4,
+  "max_steps_guard": 400,
+  "deck": [
+    {
+      "id": 0,
+      "label": "♠2",
+      "suit": 0,
+      "base_power": 2,
+      "seq_coords": [
+        2,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 1,
+      "label": "♠3",
+      "suit": 0,
+      "base_power": 3,
+      "seq_coords": [
+        3,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 2,
+      "label": "♠4",
+      "suit": 0,
+      "base_power": 4,
+      "seq_coords": [
+        4,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 3,
+      "label": "♠5",
+      "suit": 0,
+      "base_power": 5,
+      "seq_coords": [
+        5,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 4,
+      "label": "♠6",
+      "suit": 0,
+      "base_power": 6,
+      "seq_coords": [
+        6,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 5,
+      "label": "♠7",
+      "suit": 0,
+      "base_power": 7,
+      "seq_coords": [
+        7,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 6,
+      "label": "♠8",
+      "suit": 0,
+      "base_power": 8,
+      "seq_coords": [
+        8,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 7,
+      "label": "♠9",
+      "suit": 0,
+      "base_power": 9,
+      "seq_coords": [
+        9,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 8,
+      "label": "♠10",
+      "suit": 0,
+      "base_power": 10,
+      "seq_coords": [
+        10,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 9,
+      "label": "♠J",
+      "suit": 0,
+      "base_power": 11,
+      "seq_coords": [
+        11,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 10,
+      "label": "♠Q",
+      "suit": 0,
+      "base_power": 12,
+      "seq_coords": [
+        12,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 11,
+      "label": "♠K",
+      "suit": 0,
+      "base_power": 13,
+      "seq_coords": [
+        13,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 12,
+      "label": "♠A",
+      "suit": 0,
+      "base_power": 14,
+      "seq_coords": [
+        1,
+        14
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 13,
+      "label": "♥2",
+      "suit": 1,
+      "base_power": 2,
+      "seq_coords": [
+        2,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 14,
+      "label": "♥3",
+      "suit": 1,
+      "base_power": 3,
+      "seq_coords": [
+        3,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 15,
+      "label": "♥4",
+      "suit": 1,
+      "base_power": 4,
+      "seq_coords": [
+        4,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 16,
+      "label": "♥5",
+      "suit": 1,
+      "base_power": 5,
+      "seq_coords": [
+        5,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 17,
+      "label": "♥6",
+      "suit": 1,
+      "base_power": 6,
+      "seq_coords": [
+        6,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 18,
+      "label": "♥7",
+      "suit": 1,
+      "base_power": 7,
+      "seq_coords": [
+        7,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 19,
+      "label": "♥8",
+      "suit": 1,
+      "base_power": 8,
+      "seq_coords": [
+        8,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 20,
+      "label": "♥9",
+      "suit": 1,
+      "base_power": 9,
+      "seq_coords": [
+        9,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 21,
+      "label": "♥10",
+      "suit": 1,
+      "base_power": 10,
+      "seq_coords": [
+        10,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 22,
+      "label": "♥J",
+      "suit": 1,
+      "base_power": 11,
+      "seq_coords": [
+        11,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 23,
+      "label": "♥Q",
+      "suit": 1,
+      "base_power": 12,
+      "seq_coords": [
+        12,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 24,
+      "label": "♥K",
+      "suit": 1,
+      "base_power": 13,
+      "seq_coords": [
+        13,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 25,
+      "label": "♥A",
+      "suit": 1,
+      "base_power": 14,
+      "seq_coords": [
+        1,
+        14
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 26,
+      "label": "♣2",
+      "suit": 2,
+      "base_power": 2,
+      "seq_coords": [
+        2,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 27,
+      "label": "♣3",
+      "suit": 2,
+      "base_power": 3,
+      "seq_coords": [
+        3,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 28,
+      "label": "♣4",
+      "suit": 2,
+      "base_power": 4,
+      "seq_coords": [
+        4,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 29,
+      "label": "♣5",
+      "suit": 2,
+      "base_power": 5,
+      "seq_coords": [
+        5,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 30,
+      "label": "♣6",
+      "suit": 2,
+      "base_power": 6,
+      "seq_coords": [
+        6,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 31,
+      "label": "♣7",
+      "suit": 2,
+      "base_power": 7,
+      "seq_coords": [
+        7,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 32,
+      "label": "♣8",
+      "suit": 2,
+      "base_power": 8,
+      "seq_coords": [
+        8,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 33,
+      "label": "♣9",
+      "suit": 2,
+      "base_power": 9,
+      "seq_coords": [
+        9,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 34,
+      "label": "♣10",
+      "suit": 2,
+      "base_power": 10,
+      "seq_coords": [
+        10,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 35,
+      "label": "♣J",
+      "suit": 2,
+      "base_power": 11,
+      "seq_coords": [
+        11,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 36,
+      "label": "♣Q",
+      "suit": 2,
+      "base_power": 12,
+      "seq_coords": [
+        12,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 37,
+      "label": "♣K",
+      "suit": 2,
+      "base_power": 13,
+      "seq_coords": [
+        13,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 38,
+      "label": "♣A",
+      "suit": 2,
+      "base_power": 14,
+      "seq_coords": [
+        1,
+        14
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 39,
+      "label": "♦2",
+      "suit": 3,
+      "base_power": 2,
+      "seq_coords": [
+        2,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 40,
+      "label": "♦3",
+      "suit": 3,
+      "base_power": 3,
+      "seq_coords": [
+        3,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 41,
+      "label": "♦4",
+      "suit": 3,
+      "base_power": 4,
+      "seq_coords": [
+        4,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 42,
+      "label": "♦5",
+      "suit": 3,
+      "base_power": 5,
+      "seq_coords": [
+        5,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 43,
+      "label": "♦6",
+      "suit": 3,
+      "base_power": 6,
+      "seq_coords": [
+        6,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 44,
+      "label": "♦7",
+      "suit": 3,
+      "base_power": 7,
+      "seq_coords": [
+        7,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 45,
+      "label": "♦8",
+      "suit": 3,
+      "base_power": 8,
+      "seq_coords": [
+        8,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 46,
+      "label": "♦9",
+      "suit": 3,
+      "base_power": 9,
+      "seq_coords": [
+        9,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 47,
+      "label": "♦10",
+      "suit": 3,
+      "base_power": 10,
+      "seq_coords": [
+        10,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 48,
+      "label": "♦J",
+      "suit": 3,
+      "base_power": 11,
+      "seq_coords": [
+        11,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 49,
+      "label": "♦Q",
+      "suit": 3,
+      "base_power": 12,
+      "seq_coords": [
+        12,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 50,
+      "label": "♦K",
+      "suit": 3,
+      "base_power": 13,
+      "seq_coords": [
+        13,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 51,
+      "label": "♦A",
+      "suit": 3,
+      "base_power": 14,
+      "seq_coords": [
+        1,
+        14
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 52,
+      "label": "小王",
+      "suit": -1,
+      "base_power": 16,
+      "seq_coords": [
+        -1,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    },
+    {
+      "id": 53,
+      "label": "大王",
+      "suit": -1,
+      "base_power": 17,
+      "seq_coords": [
+        -1,
+        -1
+      ],
+      "points": 0,
+      "count": 2,
+      "back_tag": 0
+    }
+  ],
+  "team_mode": "FixedAlternating2Teams",
+  "money": {
+    "initial_balance": 0,
+    "ante": 0,
+    "ante_to_pot": false,
+    "allow_negative": true,
+    "cap_win_by_own_money": false,
+    "max_payout": null,
+    "mult_cap": 1
+  },
+  "wild_rule": {
+    "SuitAndPowerReg": {
+      "suit": 1,
+      "rank_reg": 0
+    }
+  },
+  "rank_boost": {
+    "MatchBasePowerReg": {
+      "rank_reg": 0,
+      "boosted_power": 15
+    }
+  },
+  "subset_melds": [
+    {
+      "id": 1,
+      "name": "Single",
+      "macro_bucket": 1,
+      "tier": 0,
+      "kind": {
+        "Run": {
+          "len_min": 1,
+          "len_max": 1,
+          "count_per_step": 1,
+          "step_delta": 0,
+          "use_seq_coords": false,
+          "max_power_allowed": 17,
+          "same_suit": false,
+          "allow_wild": false,
+          "pure_no_wild_only": false,
+          "wing": "None"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Pair",
+      "macro_bucket": 2,
+      "tier": 0,
+      "kind": {
+        "Run": {
+          "len_min": 1,
+          "len_max": 1,
+          "count_per_step": 2,
+          "step_delta": 0,
+          "use_seq_coords": false,
+          "max_power_allowed": 17,
+          "same_suit": false,
+          "allow_wild": true,
+          "pure_no_wild_only": false,
+          "wing": "None"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "Triplet",
+      "macro_bucket": 3,
+      "tier": 0,
+      "kind": {
+        "Run": {
+          "len_min": 1,
+          "len_max": 1,
+          "count_per_step": 3,
+          "step_delta": 0,
+          "use_seq_coords": false,
+          "max_power_allowed": 15,
+          "same_suit": false,
+          "allow_wild": true,
+          "pure_no_wild_only": false,
+          "wing": "None"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "FullHouse(3+2)",
+      "macro_bucket": 5,
+      "tier": 0,
+      "kind": {
+        "Run": {
+          "len_min": 1,
+          "len_max": 1,
+          "count_per_step": 3,
+          "step_delta": 0,
+          "use_seq_coords": false,
+          "max_power_allowed": 15,
+          "same_suit": false,
+          "allow_wild": true,
+          "pure_no_wild_only": false,
+          "wing": "PairPerGroup"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "5-Straight",
+      "macro_bucket": 6,
+      "tier": 0,
+      "kind": {
+        "Run": {
+          "len_min": 5,
+          "len_max": 5,
+          "count_per_step": 1,
+          "step_delta": 1,
+          "use_seq_coords": true,
+          "max_power_allowed": 14,
+          "same_suit": false,
+          "allow_wild": true,
+          "pure_no_wild_only": false,
+          "wing": "None"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "Tube(3-Pairs)",
+      "macro_bucket": 7,
+      "tier": 0,
+      "kind": {
+        "Run": {
+          "len_min": 3,
+          "len_max": 3,
+          "count_per_step": 2,
+          "step_delta": 1,
+          "use_seq_coords": true,
+          "max_power_allowed": 14,
+          "same_suit": false,
+          "allow_wild": true,
+          "pure_no_wild_only": false,
+          "wing": "None"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "Plate(2-Triplets)",
+      "macro_bucket": 8,
+      "tier": 0,
+      "kind": {
+        "Run": {
+          "len_min": 2,
+          "len_max": 2,
+          "count_per_step": 3,
+          "step_delta": 1,
+          "use_seq_coords": true,
+          "max_power_allowed": 14,
+          "same_suit": false,
+          "allow_wild": true,
+          "pure_no_wild_only": false,
+          "wing": "None"
+        }
+      }
+    },
+    {
+      "id": 8,
+      "name": "Bomb(4..5)",
+      "macro_bucket": 20,
+      "tier": 1,
+      "kind": {
+        "ScaledMultiplicityBomb": {
+          "min_count": 4,
+          "max_count": 5,
+          "max_power_allowed": 15,
+          "tier_base": 1,
+          "tier_step": 1,
+          "allow_wild": true,
+          "wild_tier_penalty": 0
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "StraightFlush",
+      "macro_bucket": 22,
+      "tier": 3,
+      "kind": {
+        "Run": {
+          "len_min": 5,
+          "len_max": 5,
+          "count_per_step": 1,
+          "step_delta": 1,
+          "use_seq_coords": true,
+          "max_power_allowed": 14,
+          "same_suit": true,
+          "allow_wild": true,
+          "pure_no_wild_only": false,
+          "wing": "None"
+        }
+      }
+    },
+    {
+      "id": 10,
+      "name": "HeavyBomb(6..10)",
+      "macro_bucket": 23,
+      "tier": 4,
+      "kind": {
+        "ScaledMultiplicityBomb": {
+          "min_count": 6,
+          "max_count": 10,
+          "max_power_allowed": 15,
+          "tier_base": 4,
+          "tier_step": 1,
+          "allow_wild": true,
+          "wild_tier_penalty": 0
+        }
+      }
+    },
+    {
+      "id": 11,
+      "name": "FourJokers(天王炸)",
+      "macro_bucket": 25,
+      "tier": 9,
+      "kind": {
+        "ExactTypeCounts": {
+          "required": [
+            [
+              52,
+              2
+            ],
+            [
+              53,
+              2
+            ]
+          ]
+        }
+      }
+    }
+  ],
+  "partition_wins": [],
+  "setup": {
+    "shuffle_cluster_kappa": 0,
+    "deal_per_seat": 27,
+    "bonus_zone_cards": 0,
+    "dead_pool_cards": 0,
+    "dead_wall_reserve": 0,
+    "init_counters": [
+      [
+        0,
+        7
+      ]
+    ],
+    "indicator_wild": "None",
+    "first_seat_policy": "Random",
+    "previous_finish_order": []
+  },
+  "phases": [
+    {
+      "TributeExchange": {
+        "resist_card_count": [
+          53,
+          2
+        ],
+        "return_max_base_power": 10
+      }
+    },
+    {
+      "ClimbingLoop": {
+        "allow_pass": true,
+        "bomb_mult_min_tier": null,
+        "mult_cap": 1,
+        "capture_trick_points": false,
+        "mult_triggers": [],
+        "termination": "TeamCompleteFinish",
+        "settlement": {
+          "PartnershipFinishOrder": {
+            "double_down_points": 3,
+            "single_down_points": 2,
+            "split_down_points": 1
+          }
+        }
+      }
+    }
+  ]
+}

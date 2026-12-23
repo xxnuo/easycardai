@@ -1,0 +1,85 @@
+{
+  "protocol": {
+    "episodes_per_run": 16384,
+    "interleaved_trials": 3,
+    "aggregation": "median",
+    "unit": "M_steps_per_sec",
+    "non_regression_gate": {
+      "kernel_leak_hits": 0,
+      "max_1t_geomean_drop_pct": 5.0,
+      "max_unexplained_best_drop_pct": 10.0
+    }
+  },
+  "wa_intel_16t_avx2_rpls_vulkan": {
+    "v0.2_hardcoded_rust_ccbbc49": {
+      "limits": { "max_types": 64, "max_cards": 256, "max_seats": 4 },
+      "games": {
+        "doudizhu_2p_46": { "1T": 0.64, "16T": 6.68, "GPU": 98.04, "HYB": 62.65, "BEST": 98.04 },
+        "doudizhu_54": { "1T": 0.92, "16T": 9.49, "GPU": 39.25, "HYB": 44.60, "BEST": 44.60 },
+        "guandan_108": { "1T": 0.71, "16T": 7.52, "GPU": 18.94, "HYB": 26.36, "BEST": 26.36 },
+        "mahjong_136": { "1T": 1.01, "16T": 9.13, "GPU": 7.84, "HYB": 16.69, "BEST": 16.69 },
+        "mahjong_sichuan_108": { "1T": 1.14, "16T": 10.44, "GPU": 4.55, "HYB": 14.25, "BEST": 14.25 }
+      }
+    },
+    "v0.6_prebuilt_unicard_vm_d6d8a1c": {
+      "binary_bytes": 16566528,
+      "check_ts_total_ms": 59.74,
+      "check_ts_per_game_ms": 6.64,
+      "limits": { "max_types": 128, "max_cards": 384, "max_seats": 10, "max_zones": 26 },
+      "games": {
+        "baohuang_216": { "1T": 2.06, "16T": 16.20, "BEST": 16.20 },
+        "doudizhu_2p_46": { "1T": 0.52, "16T": 4.29, "GPU": 40.58, "HYB": 27.47, "BEST": 40.58 },
+        "doudizhu_54": { "1T": 0.54, "16T": 5.20, "GPU": 45.96, "HYB": 37.60, "BEST": 45.96 },
+        "gouji_216": { "1T": 2.21, "16T": 16.40, "BEST": 16.40 },
+        "guandan_108": { "1T": 0.58, "16T": 5.14, "GPU": 18.73, "HYB": 26.05, "BEST": 26.05 },
+        "mahjong_136": { "1T": 0.91, "16T": 4.92, "GPU": 8.34, "HYB": 10.78, "BEST": 10.78 },
+        "mahjong_sichuan_108": { "1T": 1.02, "16T": 4.73, "GPU": 5.19, "HYB": 9.21, "BEST": 9.21 },
+        "sanguosha_poker_108": { "1T": 2.13, "16T": 16.29, "BEST": 16.29 },
+        "tractor_108": { "1T": 1.25, "16T": 8.53, "BEST": 8.53 }
+      }
+    },
+    "v0.7_universal_unigame_vm_442ee06": {
+      "binary_bytes": 16698304,
+      "check_ts_total_ms": 87.85,
+      "check_ts_per_game_ms": 7.32,
+      "kernel_leak_hits": 0,
+      "limits": { "max_types": 128, "max_cards": 384, "max_seats": 10, "max_zones": 40, "max_blocks": 48 },
+      "games": {
+        "asymmetric_blind_swap_54": { "1T": 0.60, "16T": 3.32, "GPU": 42.47, "HYB": 38.16, "BEST": 42.47 },
+        "baohuang_216": { "1T": 2.08, "16T": 14.77, "BEST": 14.77 },
+        "dice_cup_clash_36": { "1T": 1.64, "16T": 11.36, "GPU": 54.41, "HYB": 46.52, "BEST": 54.41 },
+        "doudizhu_2p_46": { "1T": 0.55, "16T": 3.58, "GPU": 38.26, "HYB": 30.50, "BEST": 38.26 },
+        "doudizhu_54": { "1T": 0.57, "16T": 5.05, "GPU": 42.28, "HYB": 29.76, "BEST": 42.28 },
+        "gouji_216": { "1T": 2.26, "16T": 17.21, "BEST": 17.21 },
+        "guandan_108": { "1T": 0.66, "16T": 5.50, "GPU": 16.26, "HYB": 26.30, "BEST": 26.30 },
+        "mahjong_136": { "1T": 0.92, "16T": 4.49, "GPU": 10.76, "HYB": 14.55, "BEST": 14.55 },
+        "mahjong_sichuan_108": { "1T": 1.02, "16T": 5.20, "GPU": 5.62, "HYB": 11.01, "BEST": 11.01 },
+        "sanguosha_poker_108": { "1T": 2.83, "16T": 23.70, "BEST": 23.70 },
+        "spatial_grid_line_36": { "1T": 0.24, "16T": 1.99, "GPU": 24.95, "HYB": 18.09, "BEST": 24.95 },
+        "tractor_108": { "1T": 1.40, "16T": 11.62, "BEST": 11.62 }
+      }
+    }
+  },
+  "kompiler_9950x_avx512_rtx5060_v0.6_d6d8a1c": {
+    "doudizhu_54": 1661.93,
+    "doudizhu_2p_46": 1075.57,
+    "guandan_108": 867.44,
+    "mahjong_136": 296.58,
+    "mahjong_sichuan_108": 158.33,
+    "sanguosha_poker_108": 46.58,
+    "baohuang_216": 44.65,
+    "gouji_216": 41.33,
+    "tractor_108": 22.59
+  },
+  "tm_apple_m4_neon_metal_v0.6_d6d8a1c": {
+    "doudizhu_54": 192.15,
+    "guandan_108": 151.61,
+    "doudizhu_2p_46": 122.91,
+    "mahjong_136": 30.74,
+    "sanguosha_poker_108": 25.67,
+    "mahjong_sichuan_108": 21.39,
+    "gouji_216": 16.19,
+    "baohuang_216": 15.07,
+    "tractor_108": 10.62
+  }
+}

@@ -386,10 +386,19 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
                 }
             }
         }
+        let mut proj_sregs = st.seat_regs[s as usize];
+        if let Some(obs) = observer_seat {
+            let obit = 1u16 << obs;
+            for r in 0..MAX_SEAT_REGS {
+                if (st.seat_reg_vis[s as usize][r] & obit) == 0 {
+                    proj_sregs[r] = i32::MIN;
+                }
+            }
+        }
         seats.push(SeatObservation {
             seat: s,
             team: proj_team(s as usize),
-            seat_regs: st.seat_regs[s as usize],
+            seat_regs: proj_sregs,
             eliminated: (st.eliminated_mask & (1u16 << s)) != 0,
             hand_count: st.zone_totals[hz as usize],
             hand_cards: project_zone(hz),
@@ -406,6 +415,15 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
     let money_bal = st.money.balance[..n_usize].to_vec();
     let money_delta = st.money.net_delta[..n_usize].to_vec();
     let team_id_vec: Vec<u8> = (0..n_usize).map(&proj_team).collect();
+    let mut proj_gregs = st.regs.to_vec();
+    if let Some(obs) = observer_seat {
+        let obit = 1u16 << obs;
+        for (r, slot) in proj_gregs.iter_mut().enumerate() {
+            if (st.reg_vis[r] & obit) == 0 {
+                *slot = i32::MIN;
+            }
+        }
+    }
 
     PlayerObservation {
         observer_seat, phase_idx: st.block_pc, block_id, pending_mode: st.pending_mode,
@@ -415,7 +433,7 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
         money_entry_cap: st.money.entry_cap[..n_usize].to_vec(), money_net_delta: money_delta.clone(),
         money_pot: st.money.pot, money_rake: st.money.rake_collected, stack: money_bal, payoff_delta: money_delta,
         play_counts: st.emit_counts[..n_usize].to_vec(), captured_points: st.captured_scores[..n_usize].to_vec(),
-        trick_points_acc: st.staging_score_acc, winner_team: st.winning_group, counters: st.regs.to_vec(),
+        trick_points_acc: st.staging_score_acc, winner_team: st.winning_group, counters: proj_gregs,
         mem_last_play: st.mem_slots[MEM_ACTIVE_SUBSET], mem_last_discard: st.mem_slots[MEM_LAST_SINGLE],
         stock_remaining: st.source_end.saturating_sub(st.source_cursor),
         dead_pool_count: st.zone_totals[ZONE_AUX1 as usize], bonus_cards: project_zone(ZONE_AUX0),

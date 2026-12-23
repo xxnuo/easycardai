@@ -103,7 +103,10 @@ impl CompiledRule {
                 }
                 BlockKind::TrickFollowLoop { .. }
                 | BlockKind::SecretPartitionAssign { .. }
-                | BlockKind::Aux0Exchange { .. } => {
+                | BlockKind::Aux0Exchange { .. }
+                | BlockKind::KeeperOp { .. }
+                | BlockKind::RandomOp { .. }
+                | BlockKind::PlayerSelect { .. } => {
                     has_cpu_only_block = true;
                 }
                 BlockKind::SubsetCompareLoop {
@@ -352,6 +355,15 @@ impl CompiledRule {
                                 ));
                             }
                         }
+                        GuardCond::SeatVarAtLeast { seat, reg, .. } => {
+                            check_seat_ref(seat, &blk.id)?;
+                            if (reg as usize) >= crate::state::MAX_SEAT_REGS {
+                                return Err(format!(
+                                    "Pass1 Error in block '{}': seat_reg {} >= {}",
+                                    blk.id, reg, crate::state::MAX_SEAT_REGS
+                                ));
+                            }
+                        }
                         GuardCond::PriorOrderMinLen(_) => {}
                     }
                     (
@@ -488,6 +500,11 @@ impl CompiledRule {
                     }
                     (BLOCK_HALT, BLOCK_HALT)
                 }
+                BlockKind::KeeperOp { next_block, .. }
+                | BlockKind::RandomOp { next_block, .. }
+                | BlockKind::PlayerSelect { next_block, .. } => {
+                    (resolve_target(next_block, &blk.id)?, BLOCK_HALT)
+                }
             };
             edges.push(edge);
         }
@@ -495,17 +512,20 @@ impl CompiledRule {
         let is_zero_step = |k: &BlockKind| {
             matches!(
                 k,
-                BlockKind::GuardJump { .. } | BlockKind::SecretPartitionAssign { .. }
+                BlockKind::GuardJump { .. }
+                    | BlockKind::SecretPartitionAssign { .. }
+                    | BlockKind::KeeperOp { .. }
+                    | BlockKind::RandomOp { .. }
             )
         };
         for start_pc in 0..spec.blocks.len() {
             if is_zero_step(&spec.blocks[start_pc].kind) {
-                let mut stack = vec![(start_pc as u8, 0u32)];
+                let mut stack = vec![(start_pc as u8, 0u64)];
                 while let Some((cur, visited_mask)) = stack.pop() {
                     if cur == BLOCK_HALT {
                         continue;
                     }
-                    let bit = 1u32 << (cur as usize);
+                    let bit = 1u64 << (cur as usize);
                     if (visited_mask & bit) != 0 {
                         return Err(format!(
                             "Pass1 Error: cycle detected in zero-step blocks involving '{}'",
@@ -755,6 +775,18 @@ impl CompiledRule {
                     rules: rules.len(),
                     turn_draw: *turn_draw_count,
                 }),
+                BlockKind::KeeperOp { op, .. } => ops.push(IrOp::KeeperMicroStep {
+                    op: format!("{:?}", op),
+                    next_pc: e0,
+                }),
+                BlockKind::RandomOp { op, .. } => ops.push(IrOp::RandomMicroStep {
+                    op: format!("{:?}", op),
+                    next_pc: e0,
+                }),
+                BlockKind::PlayerSelect { mode, .. } => ops.push(IrOp::PlayerSelectStep {
+                    mode: format!("{:?}", mode),
+                    next_pc: e0,
+                }),
             }
         }
         ops
@@ -817,6 +849,15 @@ impl CompiledRule {
                     "  loop.targeted_rules(rules={}, turn_draw={})",
                     rules, turn_draw
                 ),
+                IrOp::KeeperMicroStep { op, next_pc } => {
+                    format!("  keeper.op {} ->@{}", op, next_pc)
+                }
+                IrOp::RandomMicroStep { op, next_pc } => {
+                    format!("  random.op {} ->@{}", op, next_pc)
+                }
+                IrOp::PlayerSelectStep { mode, next_pc } => {
+                    format!("  player.select {} ->@{}", mode, next_pc)
+                }
             })
             .collect();
 

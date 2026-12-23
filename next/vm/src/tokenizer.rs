@@ -14,16 +14,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::compiler::{CompiledRule, BLOCK_HALT};
 use crate::ir::{
-    AttachmentSpec, BlockKind, CardBehaviorKind, GroupRemap, GuardCond, InitialActorPolicy,
-    LoopTerminationSpec, LoopTransferSpec, MarkerWildSpec, PartitionMode, PartitionPatternSpec,
-    RankRemap, SeatRef, SecretAssignMode, SubsetPatternKind, VisibilityMode, WildSelector,
-    MAX_REGS, MAX_TYPES,
+    AttachmentSpec, BlockKind, BoxAddr, BoxVisSpec, CardBehaviorKind, CountSource, GroupRemap,
+    GuardCond, InitialActorPolicy, ItemSelector, KeeperMicroOp, LoopTerminationSpec,
+    LoopTransferSpec, MarkerWildSpec, PartitionMode, PartitionPatternSpec, PlayerScheduleMode,
+    RandomMicroOp, RankRemap, SeatRef, SeatTarget, SecretAssignMode, SelectorExtremum,
+    SubsetPatternKind, VisibilityMode, WildSelector, MAX_REGS, MAX_TYPES,
 };
 use crate::machine::resolve_seat_ref_public;
+use crate::machine_automaton::{resolve_box_addr, resolve_vis_mask};
 use crate::simd_ops::FastRng;
 use crate::state::{
-    zone_seat_private, zone_seat_public, ActionOp, PendingMode, VmAction, VmState, MAX_SEAT_REGS,
-    MEM_ACTIVE_SUBSET, MEM_LAST_SINGLE, ZONE_AUX0, ZONE_AUX1, ZONE_PUBLIC, ZONE_SOURCE,
+    zone_seat_box, zone_seat_private, zone_seat_public, ActionOp, PendingMode, VmAction, VmState,
+    MAX_SEAT_REGS, MEM_ACTIVE_SUBSET, MEM_LAST_SINGLE, ZONE_AUX0, ZONE_AUX1, ZONE_PUBLIC,
+    ZONE_SOURCE,
 };
 
 /// Closed model vocabulary size (`0 .. 1024`). Every emitted token strictly satisfies `tok < 1024`.
@@ -181,6 +184,14 @@ pub const TOK_LOCKED_CARD_MASK: u16 = 789;
 pub const TOK_BLK_AUX0_EXCHANGE: u16 = 790;
 pub const TOK_BLK_TARGETED_LOOP: u16 = 791;
 pub const TOK_BEH_BASE: u16 = 792;
+pub const TOK_BOX_DECL: u16 = 804;
+pub const TOK_INIT_SEAT_VAR: u16 = 805;
+pub const TOK_GUARD_SEAT_VAR_GE: u16 = 806;
+pub const TOK_BLK_KEEPER_OP: u16 = 807;
+pub const TOK_BLK_RANDOM_OP: u16 = 808;
+pub const TOK_BLK_PLAYER_SELECT: u16 = 809;
+pub const TOK_SEAT_BOX2_CARDS: u16 = 810;
+pub const TOK_CARRY_VARS: u16 = 811;
 
 /// `832 ..= 1023` (192 slots): Reserved future vocabulary expansion.
 pub const TOK_RESERVED_BASE: u16 = 832;
@@ -437,6 +448,19 @@ impl TokenHistoryStep {
                 BlockKind::Aux0Exchange { .. } => {
                     cards_known_mask = 1u16 << action.actor;
                 }
+                BlockKind::PlayerSelect {
+                    from_box,
+                    to_box,
+                    vis,
+                    ..}
+                => {
+                    let (_, src_owner) =
+                        resolve_box_addr(rule, st_before, *from_box, Some(action.actor));
+                    let (_, dst_owner) =
+                        resolve_box_addr(rule, st_before, *to_box, Some(action.actor));
+                    cards_known_mask = resolve_vis_mask(st_before, *vis, src_owner, dst_owner)
+                        | (1u16 << action.actor);
+                }
                 _ => {}
             }
         }
@@ -578,6 +602,34 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
         InitialActorPolicy::HolderOfCard(cid) => {
             out.push(TOK_INIT_ACTOR_HOLDER);
             out.push(perm.card_tok(cid));
+        }
+    }
+    for bd in &spec.setup.boxes {
+        out.push(TOK_BOX_DECL);
+        out.push(encode_nonneg_int(bd.slot as u16));
+        out.push(encode_bool(bd.per_seat));
+        out.push(encode_nonneg_int(bd.sites as u16));
+        out.push(encode_bool(bd.ordered));
+        encode_box_vis(bd.vis_exist, &mut out);
+        encode_box_vis(bd.vis_identity, &mut out);
+        out.push(encode_nonneg_int(bd.edges.len() as u16));
+    }
+    for sv in &spec.setup.init_seat_vars {
+        out.push(TOK_INIT_SEAT_VAR);
+        encode_seat_target(sv.target, &mut out);
+        out.push(encode_nonneg_int(sv.reg as u16));
+        out.push(encode_signed_int(sv.val));
+        encode_box_vis(sv.vis, &mut out);
+    }
+    if !spec.setup.carry_global_vars.is_empty() || !spec.setup.carry_seat_vars.is_empty() {
+        out.push(TOK_CARRY_VARS);
+        out.push(encode_nonneg_int(spec.setup.carry_global_vars.len() as u16));
+        for &r in &spec.setup.carry_global_vars {
+            out.push(encode_nonneg_int(r as u16));
+        }
+        out.push(encode_nonneg_int(spec.setup.carry_seat_vars.len() as u16));
+        for &r in &spec.setup.carry_seat_vars {
+            out.push(encode_nonneg_int(r as u16));
         }
     }
 
@@ -911,6 +963,40 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
                     out.push(TOK_BEH_BASE + behavior_opcode_idx(beh));
                 }
             }
+            BlockKind::KeeperOp { op, .. } => {
+                out.push(TOK_BLK_KEEPER_OP);
+                encode_keeper_op(*op, &mut out);
+                push_edge(&mut out, e0);
+            }
+            BlockKind::RandomOp { op, .. } => {
+                out.push(TOK_BLK_RANDOM_OP);
+                encode_random_op(*op, &mut out);
+                push_edge(&mut out, e0);
+            }
+            BlockKind::PlayerSelect {
+                mode,
+                from_box,
+                to_box,
+                selector,
+                vis,
+                ..}
+            => {
+                out.push(TOK_BLK_PLAYER_SELECT);
+                match *mode {
+                    PlayerScheduleMode::Single(sr) => {
+                        out.push(encode_nonneg_int(0));
+                        encode_seat_ref(sr, &mut out);
+                    }
+                    PlayerScheduleMode::SimultaneousAll => {
+                        out.push(encode_nonneg_int(1));
+                    }
+                }
+                encode_box_addr(*from_box, &mut out);
+                encode_box_addr(*to_box, &mut out);
+                encode_item_selector(*selector, perm, &mut out);
+                encode_box_vis(*vis, &mut out);
+                push_edge(&mut out, e0);
+            }
         }
     }
 
@@ -968,6 +1054,135 @@ fn encode_guard_cond(cond: GuardCond, perm: &SymmetryPermuter, out: &mut Vec<u16
             out.push(TOK_GUARD_REG_GE);
             out.push(encode_nonneg_int(reg as u16));
             out.push(encode_signed_int(min_val));
+        }
+        GuardCond::SeatVarAtLeast { seat, reg, min_val } => {
+            out.push(TOK_GUARD_SEAT_VAR_GE);
+            encode_seat_ref(seat, out);
+            out.push(encode_nonneg_int(reg as u16));
+            out.push(encode_signed_int(min_val));
+        }
+    }
+}
+
+fn encode_box_vis(vis: BoxVisSpec, out: &mut Vec<u16>) {
+    match vis {
+        BoxVisSpec::HiddenNone => out.push(TOK_NONE_SENTINEL),
+        BoxVisSpec::OwnerOnly => out.push(TOK_VIS_TARGET_ONLY),
+        BoxVisSpec::SharedPair => out.push(TOK_VIS_SHARED_PAIR),
+        BoxVisSpec::PublicAll => out.push(TOK_VIS_PUBLIC_ALL),
+        BoxVisSpec::SeatMask(m) => out.push(encode_nonneg_int(m.min(384))),
+    }
+}
+
+fn encode_seat_target(t: SeatTarget, out: &mut Vec<u16>) {
+    match t {
+        SeatTarget::AllSeats => out.push(encode_nonneg_int(0)),
+        SeatTarget::OneSeat(sr) => {
+            out.push(encode_nonneg_int(1));
+            encode_seat_ref(sr, out);
+        }
+        SeatTarget::OtherThan(sr) => {
+            out.push(encode_nonneg_int(2));
+            encode_seat_ref(sr, out);
+        }
+    }
+}
+
+fn encode_box_addr(addr: BoxAddr, out: &mut Vec<u16>) {
+    match addr {
+        BoxAddr::Global(g) => {
+            out.push(encode_nonneg_int(0));
+            out.push(encode_nonneg_int(g as u16));
+        }
+        BoxAddr::SeatSlot { slot, seat } => {
+            out.push(encode_nonneg_int(1));
+            out.push(encode_nonneg_int(slot as u16));
+            encode_seat_ref(seat, out);
+        }
+    }
+}
+
+fn encode_count_source(cs: CountSource, out: &mut Vec<u16>) {
+    match cs {
+        CountSource::Fixed(k) => {
+            out.push(encode_nonneg_int(0));
+            out.push(encode_nonneg_int(k as u16));
+        }
+        CountSource::GlobalVar(r) => {
+            out.push(encode_nonneg_int(1));
+            out.push(encode_nonneg_int(r as u16));
+        }
+        CountSource::SeatVar(r) => {
+            out.push(encode_nonneg_int(2));
+            out.push(encode_nonneg_int(r as u16));
+        }
+    }
+}
+
+fn encode_item_selector(sel: ItemSelector, perm: &SymmetryPermuter, out: &mut Vec<u16>) {
+    encode_count_source(sel.min_count, out);
+    encode_count_source(sel.max_count, out);
+    out.push(encode_bool(sel.same_group));
+    out.push(encode_nonneg_int(perm.permute_group_mask(sel.groups_mask) & 0x017F));
+    out.push(encode_signed_int(sel.min_base_rank as i32));
+    out.push(encode_signed_int(sel.max_base_rank as i32));
+    out.push(encode_nonneg_int(match sel.extremum {
+        SelectorExtremum::Any => 0,
+        SelectorExtremum::HighestEffRankNonWild => 1,
+        SelectorExtremum::LowestEffRankNonWild => 2,
+    }));
+}
+
+fn encode_keeper_op(op: KeeperMicroOp, out: &mut Vec<u16>) {
+    match op {
+        KeeperMicroOp::SetGlobalVar { reg, val, add, vis } => {
+            out.push(encode_nonneg_int(0));
+            out.push(encode_nonneg_int(reg as u16));
+            out.push(encode_signed_int(val));
+            out.push(encode_bool(add));
+            encode_box_vis(vis, out);
+        }
+        KeeperMicroOp::SetSeatVar { target, reg, val, add, vis } => {
+            out.push(encode_nonneg_int(1));
+            encode_seat_target(target, out);
+            out.push(encode_nonneg_int(reg as u16));
+            out.push(encode_signed_int(val));
+            out.push(encode_bool(add));
+            encode_box_vis(vis, out);
+        }
+        KeeperMicroOp::SetVisVar { is_seat, target, reg, vis } => {
+            out.push(encode_nonneg_int(2));
+            out.push(encode_bool(is_seat));
+            encode_seat_target(target, out);
+            out.push(encode_nonneg_int(reg as u16));
+            encode_box_vis(vis, out);
+        }
+        KeeperMicroOp::MoveBox { from_box, to_box, ring_offset, vis, .. } => {
+            out.push(encode_nonneg_int(3));
+            encode_box_addr(from_box, out);
+            encode_box_addr(to_box, out);
+            out.push(ring_offset.map_or(TOK_NONE_SENTINEL, |o| encode_signed_int(o as i32)));
+            encode_box_vis(vis, out);
+        }
+    }
+}
+
+fn encode_random_op(op: RandomMicroOp, out: &mut Vec<u16>) {
+    match op {
+        RandomMicroOp::ShuffleBox { target_box } => {
+            out.push(encode_nonneg_int(0));
+            encode_box_addr(target_box, out);
+        }
+        RandomMicroOp::RollVar { seat, reg, min_val, max_val, vis } => {
+            out.push(encode_nonneg_int(1));
+            match seat {
+                Some(sr) => encode_seat_ref(sr, out),
+                None => out.push(TOK_NONE_SENTINEL),
+            }
+            out.push(encode_nonneg_int(reg as u16));
+            out.push(encode_signed_int(min_val));
+            out.push(encode_signed_int(max_val));
+            encode_box_vis(vis, out);
         }
     }
 }
@@ -1142,10 +1357,12 @@ pub fn encode_decision_frame(
         out.extend(wtoks);
     }
 
-    // Active non-zero scalar registers `regs[0..16]`
+    // Active non-zero scalar registers `regs[0..16]` (strictly gated by `st.reg_vis[r]` FOSG permission!)
+    let obs_bit_opt = observer_seat.filter(|&s| s < n_seats).map(|s| 1u16 << s);
     let mut nz_regs = Vec::new();
     for r in 0..MAX_REGS {
-        if st.regs[r] != 0 {
+        let readable = obs_bit_opt.is_none_or(|b| (st.reg_vis[r] & b) != 0);
+        if readable && st.regs[r] != 0 {
             nz_regs.push((r as u16, st.regs[r]));
         }
     }
@@ -1269,21 +1486,37 @@ pub fn encode_decision_frame(
         out.push(encode_ratio_bucket(st.money.balance[s_usize], unit_denom));
         out.push(encode_money_log_bucket(st.money.net_delta[s_usize]));
 
-        if st.seat_regs[s_usize].iter().any(|&v| v != 0) {
+        let emit_seat_regs = (0..MAX_SEAT_REGS).any(|r| {
+            let readable = obs_bit_opt.is_none_or(|b| (st.seat_reg_vis[s_usize][r] & b) != 0);
+            !readable || st.seat_regs[s_usize][r] != 0
+        });
+        if emit_seat_regs {
             out.push(TOK_SEAT_REG_ANCHOR);
             for r in 0..MAX_SEAT_REGS {
-                out.push(encode_signed_int(st.seat_regs[s_usize][r]));
+                let readable = obs_bit_opt.is_none_or(|b| (st.seat_reg_vis[s_usize][r] & b) != 0);
+                if readable {
+                    out.push(encode_signed_int(st.seat_regs[s_usize][r]));
+                } else {
+                    out.push(TOK_HIDDEN_CARD);
+                }
             }
         }
 
         // Exposed `SeatPublic[s]` cards (e.g. exposed tuples/melds or publicly revealed private hand)
         if st.zone_totals[mz as usize] > 0 {
             out.push(TOK_SEAT_PUBLIC_CARDS);
-            let mask_opt = observer_seat.filter(|&o| o < n_seats).map(|o| 1u16 << o);
-            push_visible_zone_multiset(rule, st, mz, mask_opt, perm, &mut out);
+            push_visible_zone_multiset(rule, st, mz, obs_bit_opt, perm, &mut out);
+        }
+        // User-declared per-seat `Box` slot 2 (`zone_seat_box(2, s)`, e.g. blind swap buffer or cup)
+        let b2z = zone_seat_box(2, s);
+        if st.zone_totals[b2z as usize] > 0
+            && obs_bit_opt.is_none_or(|b| (st.box_vis_exist[b2z as usize] & b) != 0)
+        {
+            out.push(TOK_SEAT_BOX2_CARDS);
+            push_visible_zone_multiset(rule, st, b2z, obs_bit_opt, perm, &mut out);
         }
 
-        // If any cards in `SeatPrivate[s]` are known to observer (for `s != obs`, e.g. exposed hand or tribute), encode them!
+        // If any items in `SeatPrivate[s]` are known to observer (for `s != obs`, e.g. exposed box or shared-pair transfer), encode them!
         if Some(s) != observer_seat {
             let mask_opt = observer_seat.filter(|&o| o < n_seats).map(|o| 1u16 << o);
             if let Some(m) = mask_opt {
@@ -1643,6 +1876,17 @@ pub fn disassemble_token(tok: u16) -> String {
         TOK_FLIP_CHECK_TAG => "FLIP_CHK".into(),
         TOK_EFF_GROUP_REMAP => "EFF_GRP".into(),
         TOK_LOCKED_CARD_MASK => "LOCK_MASK".into(),
+        TOK_BLK_AUX0_EXCHANGE => "OP_AUX0_EXCH".into(),
+        TOK_BLK_TARGETED_LOOP => "OP_TGT_LOOP".into(),
+        792..=803 => format!("BEH#{}", tok - 792),
+        TOK_BOX_DECL => "BOX_DECL".into(),
+        TOK_INIT_SEAT_VAR => "INIT_SVAR".into(),
+        TOK_GUARD_SEAT_VAR_GE => "GUARD_SVAR_GE".into(),
+        TOK_BLK_KEEPER_OP => "OP_KEEPER".into(),
+        TOK_BLK_RANDOM_OP => "OP_RANDOM".into(),
+        TOK_BLK_PLAYER_SELECT => "OP_PLY_SEL".into(),
+        TOK_SEAT_BOX2_CARDS => "SEAT_BOX2".into(),
+        TOK_CARRY_VARS => "CARRY_VARS".into(),
         _ => format!("RSV#{}", tok),
     }
 }

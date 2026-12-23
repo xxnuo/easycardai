@@ -18,6 +18,29 @@ pub fn new_episode(rule: &CompiledRule, seed: u64) -> VmState {
     new_episode_with_balances(rule, seed, None)
 }
 
+pub fn new_episode_with_carry(rule: &CompiledRule, seed: u64, carry: &MatchCarry) -> VmState {
+    let bal = (!carry.money_balances.is_empty()).then_some(carry.money_balances.as_slice());
+    let mut rng = FastRng::from_seed(seed);
+    let mut st = VmState::zeroed();
+    let n = rule.spec.num_seats;
+    st.num_seats = n;
+    st.active_mask = (1u16 << n) - 1;
+    st.step_dir = 1;
+    st.money = MoneyLedger::init(&rule.spec.money, n, bal);
+    for &(reg, val) in &rule.spec.setup.init_regs {
+        if (reg as usize) < MAX_REGS {
+            st.regs[reg as usize] = val;
+        }
+    }
+    deal_and_reset_zones(rule, &mut st, &mut rng);
+    crate::machine_automaton::apply_match_carry(&mut st, carry);
+    refresh_dynamic_attrs(rule, &mut st);
+    st.block_pc = 0;
+    enter_block(rule, &mut st, 0);
+    keeper_complete(rule, &mut st);
+    st
+}
+
 pub fn new_episode_with_balances(
     rule: &CompiledRule,
     seed: u64,
@@ -58,6 +81,7 @@ fn deal_and_reset_zones(rule: &CompiledRule, st: &mut VmState, rng: &mut FastRng
     st.captured_scores = [0; MAX_SEATS];
     st.staging_score_acc = 0;
     st.marker_type_id = -1;
+    crate::machine_automaton::init_boxes_and_vars(rule, st);
 
     for s in 0..(n as usize) {
         match rule.spec.partition_mode {
@@ -396,6 +420,10 @@ fn eval_guard_cond(rule: &CompiledRule, st: &VmState, cond: GuardCond) -> bool {
         GuardCond::RegAtLeast { reg, min_val } => {
             (reg as usize) < MAX_REGS && st.regs[reg as usize] >= min_val
         }
+        GuardCond::SeatVarAtLeast { seat, reg, min_val } => {
+            let s = resolve_seat_ref(rule, st, seat) as usize;
+            (reg as usize) < MAX_SEAT_REGS && st.seat_regs[s][reg as usize] >= min_val
+        }
     }
 }
 
@@ -530,6 +558,20 @@ fn enter_block(rule: &CompiledRule, st: &mut VmState, mut target_pc: u8) {
                 );
                 return;
             }
+            BlockKind::KeeperOp { op, .. } => {
+                crate::machine_automaton::exec_keeper_op(rule, st, op);
+                target_pc = e_then;
+                hops += 1;
+            }
+            BlockKind::RandomOp { op, .. } => {
+                crate::machine_automaton::exec_random_op(rule, st, op);
+                target_pc = e_then;
+                hops += 1;
+            }
+            BlockKind::PlayerSelect { mode, .. } => {
+                crate::machine_automaton::enter_player_select(rule, st, *mode);
+                return;
+            }
         }
     }
 }
@@ -548,6 +590,17 @@ pub fn keeper_complete(rule: &CompiledRule, st: &mut VmState) {
         let next_pc = rule.block_edges[pc].0;
 
         match &rule.spec.blocks[pc].kind {
+            BlockKind::PlayerSelect {
+                mode: PlayerScheduleMode::SimultaneousAll,
+                ..
+            } => {
+                if st.barrier_pending_mask == 0 {
+                    enter_block(rule, st, next_pc);
+                    continue;
+                }
+                st.current_seat = st.barrier_pending_mask.trailing_zeros() as u8;
+                return;
+            }
             BlockKind::SimultaneousRotateCards { offset, .. } => {
                 if st.barrier_pending_mask == 0 {
                     let n = st.num_seats;
@@ -885,6 +938,17 @@ pub fn legal_actions(rule: &CompiledRule, st: &VmState, out: &mut Vec<VmAction>)
         }
         BlockKind::TargetedRuleLoop { .. } => {
             crate::machine_targeted::legal_actions_targeted_loop(rule, st, out);
+        }
+        BlockKind::KeeperOp { .. } | BlockKind::RandomOp { .. } => {}
+        BlockKind::PlayerSelect {
+            mode,
+            from_box,
+            selector,
+            ..
+        } => {
+            crate::machine_automaton::legal_actions_player_select(
+                rule, st, *mode, *from_box, selector, out,
+            );
         }
     }
 }
@@ -1335,6 +1399,32 @@ pub fn step(rule: &CompiledRule, st: &mut VmState, action: VmAction) -> Option<F
             ev_summary = crate::machine_targeted::step_targeted_loop(
                 rule, st, action, *turn_draw_count, *dying_rescue_tag,
                 *bounty_draw_on_group1_elim, *wipe_pivot_on_group0_elim, *unit_stake, &mut ev_cards,
+            );
+        }
+        BlockKind::KeeperOp { .. } | BlockKind::RandomOp { .. } => {}
+        BlockKind::PlayerSelect {
+            mode,
+            from_box,
+            to_box,
+            vis,
+            set_group_reg_from_last,
+            set_pivot_to,
+            record_to_seat_mask_var,
+            ..
+        } => {
+            ev_summary = crate::machine_automaton::step_player_select(
+                rule,
+                st,
+                action,
+                *mode,
+                *from_box,
+                *to_box,
+                *vis,
+                *set_group_reg_from_last,
+                *set_pivot_to,
+                *record_to_seat_mask_var,
+                next_pc,
+                &mut ev_cards,
             );
         }
     }

@@ -344,7 +344,7 @@ pub fn run_debugger_server(host: &str, port: u16) -> Result<(), String> {
     let session = Mutex::new(DebuggerSession::new(default_rule, 42, None));
 
     println!("================================================================");
-    println!("  UniCard-VM v0.4 Pure 5-Primitive Visual Debugger listening:");
+    println!("  UniGame-VM v0.7 Pure 5-Primitive Visual Debugger listening:");
     println!("  Address -> {}", addr);
     println!(
         "  CPU: {}T ({}) | Hardware GPUs: {} | External TS Games: {}",
@@ -698,7 +698,7 @@ mod tests {
         });
 
         let r_html = send_raw_req(addr, "GET", "/", "");
-        assert!(r_html.contains("200 OK") && r_html.contains("UniCard-VM"));
+        assert!(r_html.contains("200 OK") && r_html.contains("UniGame-VM"));
 
         let r_presets = send_raw_req(addr, "GET", "/api/presets", "");
         assert!(

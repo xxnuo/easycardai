@@ -2,15 +2,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use unicard_vm::compiler::CompiledRule;
-use unicard_vm::machine::{legal_actions, new_episode, observe_state, step};
-use unicard_vm::scheduler::HeterogeneousVmScheduler;
-use unicard_vm::server::{discover_external_games, format_action_human, run_debugger_server};
-use unicard_vm::simd_ops::FastRng;
-use unicard_vm::tokenizer::{
+use unigame_vm::compiler::CompiledRule;
+use unigame_vm::machine::{legal_actions, new_episode, observe_state, step};
+use unigame_vm::scheduler::HeterogeneousVmScheduler;
+use unigame_vm::server::{discover_external_games, format_action_human, run_debugger_server};
+use unigame_vm::simd_ops::FastRng;
+use unigame_vm::tokenizer::{
     encode_episode_observation, SymmetryPermuter, TokenHistoryStep, DEFAULT_MAX_SEQ_LEN,
 };
-use unicard_vm::ts_frontend::{compile_ts_file, locate_workspace_root};
+use unigame_vm::ts_frontend::{compile_ts_file, locate_workspace_root};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -118,12 +118,12 @@ fn main() {
         }
 
         _ => {
-            println!("UniCard-VM v0.5: Pure 5-Primitive Card VM + |V|=1024 Pure-Integer Model Tokenizer");
+            println!("UniGame-VM v0.7: Universal Permissioned-Box & Automaton Game VM + |V|=1024 Pure-Integer Tokenizer");
             println!("Usage:");
-            println!("  unicard-vm check-ts [games_dir|file.ts]    Compile & verify external TypeScript programs");
-            println!("  unicard-vm bench [--rule all|key|file.ts] [--episodes 16384]");
-            println!("  unicard-vm inspect [--rule key|file.ts] [--seed 42] [--steps 12] [--tokens] [--max-seq-len 2048|none]");
-            println!("  unicard-vm serve [--host 127.0.0.1] [--port 8765]");
+            println!("  unigame-vm check-ts [games_dir|file.ts]    Compile & verify external TypeScript programs");
+            println!("  unigame-vm bench [--rule all|key|file.ts] [--episodes 16384]");
+            println!("  unigame-vm inspect [--rule key|file.ts] [--seed 42] [--steps 12] [--tokens] [--max-seq-len 2048|none]");
+            println!("  unigame-vm serve [--host 127.0.0.1] [--port 8765]");
         }
     }
 }

@@ -1,11 +1,12 @@
-//! `unicard-vm` v0.5: Pure Zero-Game-Prior Fixed-Deck Card Virtual Machine
-//! built strictly on 5 First-Class Citizens (`Card`, `Zone`, `Money`, `Pattern`, `Block`),
+//! `unigame-vm` v0.7: Pure Zero-Game-Prior Universal Imperfect-Information Game Virtual Machine
+//! built on 5 computer-science primitives (`Piece`, `Box`, `Var & Escrow`, `Matcher`, `Automaton`),
 //! an external TypeScript standard library (`stdlib/*.ts`), and a `|V| = 1024` Pure-Integer Model Tokenizer.
 
 pub mod compiler;
 pub mod gpu_wgpu;
 pub mod ir;
 pub mod machine;
+pub mod machine_automaton;
 pub mod machine_targeted;
 pub mod machine_trick;
 pub mod money;
@@ -584,7 +585,12 @@ mod tests {
                 BlockKind::SequentialTransferCard { next_block, .. }
                 | BlockKind::SimultaneousRotateCards { next_block, .. }
                 | BlockKind::SequentialAuction { next_block, .. }
-                | BlockKind::SimultaneousOptions { next_block, .. } => {
+                | BlockKind::SimultaneousOptions { next_block, .. }
+                | BlockKind::SecretPartitionAssign { next_block, .. }
+                | BlockKind::Aux0Exchange { next_block, .. }
+                | BlockKind::KeeperOp { next_block, .. }
+                | BlockKind::RandomOp { next_block, .. }
+                | BlockKind::PlayerSelect { next_block, .. } => {
                     if let Some(nx) = id_map.get(next_block) { *next_block = nx.clone(); }
                 }
                 _ => {}
@@ -892,5 +898,109 @@ mod tests {
             assert_eq!(sum_delta + st.money.rake_collected, 0);
         }
         assert!(saw_resp_stack && saw_equip_slot && saw_elim_victory);
+    }
+
+    #[test]
+    fn test_v07_unigame_asymmetric_blind_swap_and_permissioned_vars_and_carry() {
+        use crate::machine::new_episode_with_carry;
+        use crate::machine_automaton::export_match_carry;
+        use crate::tokenizer::{
+            encode_episode_observation, SymmetryPermuter, TokenHistoryStep, TOK_HIDDEN_CARD,
+            VOCAB_SIZE,
+        };
+
+        let rule =
+            CompiledRule::compile(load_external_game_spec("asymmetric_blind_swap_54")).unwrap();
+        let mut st = new_episode(&rule, 2027001);
+        // KeeperOp incremented cross-episode round counter `regs[5]` from 0 -> 1 on entry
+        assert_eq!(st.regs[5], 1);
+
+        // Step auction: pick level-3 bid so current actor immediately becomes PivotSeat with 20 cards
+        let mut acts = Vec::new();
+        legal_actions(&rule, &st, &mut acts);
+        let max_bid = *acts
+            .iter()
+            .find(|a| a.op == ActionOp::SelectOption && a.param == 3)
+            .unwrap();
+        let pivot = st.current_seat;
+        step(&rule, &mut st, max_bid);
+        assert_eq!(st.pivot_seat, pivot);
+        assert_eq!(st.zone_totals[zone_seat_private(pivot) as usize], 20);
+
+        // RandomOp rolled secret die `1..=6` into `seat_regs[pivot][2]` with `OwnerOnly` visibility!
+        let rolled_die = st.seat_regs[pivot as usize][2];
+        assert!((1..=6).contains(&rolled_die));
+        let other = (pivot + 1) % 3;
+        let obs_other_before = observe_state(&rule, &st, Some(other));
+        let obs_pivot_before = observe_state(&rule, &st, Some(pivot));
+        assert_eq!(obs_other_before.seats[pivot as usize].seat_regs[2], i32::MIN);
+        assert_eq!(obs_other_before.seats[pivot as usize].seat_regs[3], i32::MIN);
+        assert_eq!(obs_pivot_before.seats[pivot as usize].seat_regs[2], rolled_die);
+        assert_eq!(obs_pivot_before.seats[pivot as usize].seat_regs[3], 7);
+
+        // Asymmetric Simultaneous Blind Swap (`PlayerSelect::SimultaneousAll -> Box.seatSlot(2)`):
+        // Pivot has bounds `[1, 2]`; non-pivot seats have bounds `[3, 3]`!
+        assert_eq!(st.pending_mode, PendingMode::SimultaneousBarrier);
+        let perm = SymmetryPermuter::from_seed(&rule, 2027001, true);
+        let mut hist = Vec::new();
+        for s in 0..3u8 {
+            assert_eq!(st.current_seat, s);
+            legal_actions(&rule, &st, &mut acts);
+            if s == pivot {
+                assert!(acts.iter().any(|a| a.total_cards == 1));
+                assert!(acts.iter().any(|a| a.total_cards == 2));
+                assert!(acts.iter().all(|a| a.total_cards == 1 || a.total_cards == 2));
+                // Intentionally select 1 card for PivotSeat!
+                let pick1 = *acts.iter().find(|a| a.total_cards == 1).unwrap();
+                hist.push(TokenHistoryStep::record_before_step(&rule, &st, pick1));
+                step(&rule, &mut st, pick1);
+            } else {
+                assert!(acts.iter().all(|a| a.total_cards == 3));
+                let pick3 = acts[0];
+                hist.push(TokenHistoryStep::record_before_step(&rule, &st, pick3));
+                step(&rule, &mut st, pick3);
+            }
+            if s == 0 {
+                // Mid-barrier check: seat 0's items sit inside `Box.seatSlot(2, 0)` and stay blind to seat 1!
+                assert!(st.zone_totals[zone_seat_box(2, 0) as usize] > 0);
+                legal_actions(&rule, &st, &mut acts);
+                let enc1 = encode_episode_observation(&rule, &st, &hist, &acts, Some(1), &perm, Some(2048));
+                assert!(enc1.sequence_tokens.iter().all(|&t| t < VOCAB_SIZE));
+                let hist_slice = &enc1.sequence_tokens[enc1.static_prefix_len..(enc1.static_prefix_len + enc1.history_section_len)];
+                assert!(hist_slice.contains(&TOK_HIDDEN_CARD));
+            }
+        }
+
+        // KeeperOp::MoveBox (`ring_offset = +1`) atomically delivered `tmp[s] -> hand[(s+1)%3]` and emptied `tmp`!
+        for s in 0..3u8 {
+            assert_eq!(st.zone_totals[zone_seat_box(2, s) as usize], 0);
+        }
+        assert_eq!(st.zone_totals[zone_seat_private(pivot) as usize], 22);
+        assert_eq!(st.zone_totals[zone_seat_private((pivot + 1) % 3) as usize], 15);
+        assert_eq!(st.zone_totals[zone_seat_private((pivot + 2) % 3) as usize], 17);
+        assert!(st.verify_conservation(&rule.expected_type_counts));
+
+        // KeeperOp::SetVisVar flipped `seat_regs[pivot][2]` to `PublicAll`, while `seat_regs[pivot][3]` remained `OwnerOnly`!
+        let obs_other_after = observe_state(&rule, &st, Some(other));
+        assert_eq!(obs_other_after.seats[pivot as usize].seat_regs[2], rolled_die);
+        assert_eq!(obs_other_after.seats[pivot as usize].seat_regs[3], i32::MIN);
+
+        // Roll out Episode 1 to completion and test `MatchCarry` across Episode 2
+        let mut rng = FastRng::from_seed(77777);
+        let mut scratch = Vec::new();
+        let (steps, fin1) = rollout_to_end(&rule, st, &mut rng, &mut scratch);
+        assert!(steps > 0 && fin1.is_terminal());
+        assert!(fin1.verify_conservation(&rule.expected_type_counts));
+        let net_sum: i64 = fin1.money.net_delta[..3].iter().sum();
+        assert_eq!(net_sum + fin1.money.rake_collected, 0);
+
+        let carry1 = export_match_carry(&rule, &fin1);
+        assert_eq!(carry1.carried_global_vars, vec![(5, 1)]);
+        assert_eq!(carry1.carried_seat_vars[0].0, 4);
+        assert_eq!(carry1.carried_seat_vars[0].1[pivot as usize], 1);
+
+        let st2 = new_episode_with_carry(&rule, 2027002, &carry1);
+        assert_eq!(st2.regs[5], 2);
+        assert_eq!(st2.seat_regs[pivot as usize][4], 1);
     }
 }

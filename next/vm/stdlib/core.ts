@@ -1,9 +1,9 @@
 /**
- * `stdlib/core.ts` — Pure 5 First-Class Primitives Interface for `unicard-vm` v0.6.
+ * `stdlib/core.ts` — Pure 5 Computer-Science Primitives Interface for `unigame-vm` v0.7.
  *
- * This file is the ONLY contract with the Rust/WGSL VM kernel (`src/ir.rs`).
- * It contains ZERO domain-specific game names, keywords, or hardcoded rule branches.
- * Every higher-level card set, pattern template, or stage flow lives outside the VM in `stdlib/*.ts` or user `.ts` files.
+ * Primitives: `Piece` (`Card`), Permissioned `Box` (`Zone`), Scoped/Carry `Var` & `Money`,
+ * `Matcher` (`ItemSelector` & `Pattern`), and 3-Role (`keeper` / `random` / `player`) `Block` Automaton.
+ * Contains ZERO domain-specific game names, keywords, or hardcoded rule branches.
  */
 
 // ============================================================================
@@ -208,10 +208,96 @@ export const MarkerWild = {
 } as const;
 
 // ============================================================================
-// 2. Citizen 2: `Zone` (Physical Card Containers & Visibility Setup)
+// 2. Citizen 2: Permissioned `Box` (`Zone`) & Scoped/Carry `Var` Initialization
 // ============================================================================
 
 export type PartitionMode = "Independent" | "AlternatingPairs" | "DynamicPivotVsRest";
+
+export type BoxVisSpec =
+  | "HiddenNone"
+  | "OwnerOnly"
+  | "SharedPair"
+  | "PublicAll"
+  | { readonly SeatMask: number };
+
+export interface BoxDecl {
+  readonly slot: number;
+  readonly per_seat: boolean;
+  readonly sites: number;
+  readonly ordered: boolean;
+  readonly vis_exist: BoxVisSpec;
+  readonly vis_identity: BoxVisSpec;
+  readonly edges: readonly (readonly [number, number])[];
+}
+
+export type BoxAddr =
+  | { readonly Global: number }
+  | { readonly SeatSlot: { readonly slot: number; readonly seat: SeatRef } };
+
+export const Box = {
+  declPerSeat(
+    slot: number,
+    opts: {
+      readonly sites?: number;
+      readonly ordered?: boolean;
+      readonly visExist?: BoxVisSpec;
+      readonly visIdentity?: BoxVisSpec;
+      readonly edges?: readonly (readonly [number, number])[];
+    } = {}
+  ): BoxDecl {
+    assertInt("Box.declPerSeat", "slot", slot, 0, 2);
+    return {
+      slot,
+      per_seat: true,
+      sites: opts.sites ?? 1,
+      ordered: opts.ordered ?? false,
+      vis_exist: opts.visExist ?? "PublicAll",
+      vis_identity: opts.visIdentity ?? "OwnerOnly",
+      edges: opts.edges ? [...opts.edges] : [],
+    };
+  },
+  declGlobal(
+    slot: number,
+    opts: {
+      readonly sites?: number;
+      readonly ordered?: boolean;
+      readonly visExist?: BoxVisSpec;
+      readonly visIdentity?: BoxVisSpec;
+      readonly edges?: readonly (readonly [number, number])[];
+    } = {}
+  ): BoxDecl {
+    assertInt("Box.declGlobal", "slot", slot, 0, 9);
+    return {
+      slot,
+      per_seat: false,
+      sites: opts.sites ?? 1,
+      ordered: opts.ordered ?? false,
+      vis_exist: opts.visExist ?? "PublicAll",
+      vis_identity: opts.visIdentity ?? "HiddenNone",
+      edges: opts.edges ? [...opts.edges] : [],
+    };
+  },
+  global(boxId: number): BoxAddr {
+    assertInt("Box.global", "boxId", boxId, 0, 9);
+    return { Global: boxId };
+  },
+  seatSlot(slot: number, seat: SeatRef): BoxAddr {
+    assertInt("Box.seatSlot", "slot", slot, 0, 2);
+    return { SeatSlot: { slot, seat } };
+  },
+} as const;
+
+export type SeatTarget =
+  | "AllSeats"
+  | { readonly OneSeat: SeatRef }
+  | { readonly OtherThan: SeatRef };
+
+export interface InitSeatVarSpec {
+  readonly target: SeatTarget;
+  readonly reg: number;
+  readonly val: number;
+  readonly vis: BoxVisSpec;
+}
 
 export type InitialActorPolicy =
   | "Random"
@@ -224,7 +310,11 @@ export interface SetupSpec {
   readonly aux0_cards: number;
   readonly aux1_cards: number;
   readonly source_tail_reserve: number;
+  readonly boxes?: readonly BoxDecl[];
   readonly init_regs: readonly (readonly [number, number])[];
+  readonly init_seat_vars?: readonly InitSeatVarSpec[];
+  readonly carry_global_vars?: readonly number[];
+  readonly carry_seat_vars?: readonly number[];
   readonly marker_wild: MarkerWildSpec;
   readonly initial_actor: InitialActorPolicy;
   readonly prior_order: readonly number[];
@@ -236,7 +326,11 @@ export interface ZoneSetupOptions {
   readonly aux1Cards?: number;
   readonly sourceTailReserve?: number;
   readonly shuffleClusterKappa?: number;
+  readonly boxes?: readonly BoxDecl[];
   readonly initRegs?: readonly (readonly [number, number])[];
+  readonly initSeatVars?: readonly InitSeatVarSpec[];
+  readonly carryGlobalVars?: readonly number[];
+  readonly carrySeatVars?: readonly number[];
   readonly markerWild?: MarkerWildSpec;
   readonly initialActor?: InitialActorPolicy;
   readonly priorOrder?: readonly number[];
@@ -250,7 +344,11 @@ export const Zone = {
       "aux1Cards",
       "sourceTailReserve",
       "shuffleClusterKappa",
+      "boxes",
       "initRegs",
+      "initSeatVars",
+      "carryGlobalVars",
+      "carrySeatVars",
       "markerWild",
       "initialActor",
       "priorOrder",
@@ -275,7 +373,11 @@ export const Zone = {
       aux0_cards: aux0,
       aux1_cards: aux1,
       source_tail_reserve: tail,
+      boxes: opts.boxes ? [...opts.boxes] : [],
       init_regs: regs,
+      init_seat_vars: opts.initSeatVars ? [...opts.initSeatVars] : [],
+      carry_global_vars: opts.carryGlobalVars ? [...opts.carryGlobalVars] : [],
+      carry_seat_vars: opts.carrySeatVars ? [...opts.carrySeatVars] : [],
       marker_wild: opts.markerWild ?? "None",
       initial_actor: opts.initialActor ?? "Random",
       prior_order: opts.priorOrder ? [...opts.priorOrder] : [],
@@ -619,7 +721,8 @@ export type GuardCond =
         readonly min_count: number;
       };
     }
-  | { readonly RegAtLeast: { readonly reg: number; readonly min_val: number } };
+  | { readonly RegAtLeast: { readonly reg: number; readonly min_val: number } }
+  | { readonly SeatVarAtLeast: { readonly seat: SeatRef; readonly reg: number; readonly min_val: number } };
 
 export const Guard = {
   priorOrderMinLen(minLen: number): GuardCond {
@@ -643,7 +746,104 @@ export const Guard = {
     assertInt("Guard.regAtLeast", "reg", reg, 0, 15);
     return { RegAtLeast: { reg, min_val: minVal } };
   },
+  seatVarAtLeast(seat: SeatRef, reg: number, minVal: number): GuardCond {
+    assertInt("Guard.seatVarAtLeast", "reg", reg, 0, 7);
+    return { SeatVarAtLeast: { seat, reg, min_val: minVal } };
+  },
 } as const;
+
+export type CountSource =
+  | { readonly Fixed: number }
+  | { readonly GlobalVar: number }
+  | { readonly SeatVar: number };
+
+export const Count = {
+  fixed(n: number): CountSource {
+    assertInt("Count.fixed", "n", n, 0, 64);
+    return { Fixed: n };
+  },
+  globalVar(reg: number): CountSource {
+    assertInt("Count.globalVar", "reg", reg, 0, 15);
+    return { GlobalVar: reg };
+  },
+  seatVar(reg: number): CountSource {
+    assertInt("Count.seatVar", "reg", reg, 0, 7);
+    return { SeatVar: reg };
+  },
+} as const;
+
+export type SelectorExtremum = "Any" | "HighestEffRankNonWild" | "LowestEffRankNonWild";
+
+export interface ItemSelector {
+  readonly min_count: CountSource;
+  readonly max_count: CountSource;
+  readonly same_group: boolean;
+  readonly groups_mask: number;
+  readonly min_base_rank: number;
+  readonly max_base_rank: number;
+  readonly extremum: SelectorExtremum;
+  readonly forbid_seat_mask_var: number | null;
+}
+
+export const Selector = {
+  items(opts: {
+    readonly minCount: CountSource;
+    readonly maxCount?: CountSource;
+    readonly sameGroup?: boolean;
+    readonly groupsMask?: number;
+    readonly minBaseRank?: number;
+    readonly maxBaseRank?: number;
+    readonly extremum?: SelectorExtremum;
+    readonly forbidSeatMaskVar?: number | null;
+  }): ItemSelector {
+    return {
+      min_count: opts.minCount,
+      max_count: opts.maxCount ?? opts.minCount,
+      same_group: opts.sameGroup ?? false,
+      groups_mask: opts.groupsMask ?? 0xffff,
+      min_base_rank: opts.minBaseRank ?? -32000,
+      max_base_rank: opts.maxBaseRank ?? 32000,
+      extremum: opts.extremum ?? "Any",
+      forbid_seat_mask_var: opts.forbidSeatMaskVar ?? null,
+    };
+  },
+  highestEffRankNonWild(): ItemSelector {
+    return Selector.items({ minCount: Count.fixed(1), maxCount: Count.fixed(1), extremum: "HighestEffRankNonWild" });
+  },
+  baseRankAtMost(maxBaseRank: number): ItemSelector {
+    return Selector.items({ minCount: Count.fixed(1), maxCount: Count.fixed(1), maxBaseRank });
+  },
+} as const;
+
+export type PlayerScheduleMode = { readonly Single: SeatRef } | "SimultaneousAll";
+
+export type KeeperMicroOp =
+  | { readonly SetGlobalVar: { readonly reg: number; readonly val: number; readonly add: boolean; readonly vis: BoxVisSpec } }
+  | { readonly SetSeatVar: { readonly target: SeatTarget; readonly reg: number; readonly val: number; readonly add: boolean; readonly vis: BoxVisSpec } }
+  | { readonly SetVisVar: { readonly is_seat: boolean; readonly target: SeatTarget; readonly reg: number; readonly vis: BoxVisSpec } }
+  | {
+      readonly MoveBox: {
+        readonly from_box: BoxAddr;
+        readonly to_box: BoxAddr;
+        readonly ring_offset: number | null;
+        readonly max_items: CountSource | null;
+        readonly vis: BoxVisSpec;
+        readonly set_group_reg_from_last: number | null;
+        readonly set_pivot_to: SeatRef | null;
+      };
+    };
+
+export type RandomMicroOp =
+  | { readonly ShuffleBox: { readonly target_box: BoxAddr } }
+  | {
+      readonly RollVar: {
+        readonly seat: SeatRef | null;
+        readonly reg: number;
+        readonly min_val: number;
+        readonly max_val: number;
+        readonly vis: BoxVisSpec;
+      };
+    };
 
 export type CardSelectFilter =
   | "HighestEffRankNonWild"
@@ -779,6 +979,21 @@ export type BlockKind =
         readonly wipe_pivot_on_group0_elim: boolean;
         readonly unit_stake: number;
         readonly rules: readonly CardBehaviorRule[];
+      };
+    }
+  | { readonly KeeperOp: { readonly op: KeeperMicroOp; readonly next_block: string } }
+  | { readonly RandomOp: { readonly op: RandomMicroOp; readonly next_block: string } }
+  | {
+      readonly PlayerSelect: {
+        readonly mode: PlayerScheduleMode;
+        readonly from_box: BoxAddr;
+        readonly to_box: BoxAddr;
+        readonly selector: ItemSelector;
+        readonly vis: BoxVisSpec;
+        readonly set_group_reg_from_last: number | null;
+        readonly set_pivot_to: SeatRef | null;
+        readonly record_to_seat_mask_var: number | null;
+        readonly next_block: string;
       };
     };
 
@@ -1166,6 +1381,59 @@ export const Block = {
           wipe_pivot_on_group0_elim: opts.wipePivotOnGroup0Elim ?? true,
           unit_stake: opts.unitStake,
           rules: [...opts.rules],
+        },
+      },
+    };
+  },
+
+  keeperOp(id: string, opts: { readonly op: KeeperMicroOp; readonly nextBlock: string }): BlockSpec {
+    checkAllowedKeys("Block.keeperOp", opts, ["op", "nextBlock"]);
+    return { id, kind: { KeeperOp: { op: opts.op, next_block: opts.nextBlock } } };
+  },
+
+  randomOp(id: string, opts: { readonly op: RandomMicroOp; readonly nextBlock: string }): BlockSpec {
+    checkAllowedKeys("Block.randomOp", opts, ["op", "nextBlock"]);
+    return { id, kind: { RandomOp: { op: opts.op, next_block: opts.nextBlock } } };
+  },
+
+  playerSelect(
+    id: string,
+    opts: {
+      readonly mode: PlayerScheduleMode;
+      readonly fromBox: BoxAddr;
+      readonly toBox: BoxAddr;
+      readonly selector: ItemSelector;
+      readonly vis?: BoxVisSpec;
+      readonly setGroupRegFromLast?: number | null;
+      readonly setPivotTo?: SeatRef | null;
+      readonly recordToSeatMaskVar?: number | null;
+      readonly nextBlock: string;
+    }
+  ): BlockSpec {
+    checkAllowedKeys("Block.playerSelect", opts, [
+      "mode",
+      "fromBox",
+      "toBox",
+      "selector",
+      "vis",
+      "setGroupRegFromLast",
+      "setPivotTo",
+      "recordToSeatMaskVar",
+      "nextBlock",
+    ]);
+    return {
+      id,
+      kind: {
+        PlayerSelect: {
+          mode: opts.mode,
+          from_box: opts.fromBox,
+          to_box: opts.toBox,
+          selector: opts.selector,
+          vis: opts.vis ?? "PublicAll",
+          set_group_reg_from_last: opts.setGroupRegFromLast ?? null,
+          set_pivot_to: opts.setPivotTo ?? null,
+          record_to_seat_mask_var: opts.recordToSeatMaskVar ?? null,
+          next_block: opts.nextBlock,
         },
       },
     };

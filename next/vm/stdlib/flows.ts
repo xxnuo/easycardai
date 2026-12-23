@@ -2,15 +2,20 @@
  * `stdlib/flows.ts` — External TypeScript Standard Library for Basic-Block Control-Flow Graphs.
  *
  * Compiles high-level turn mechanics (prior-order card exchange with guard resistance,
- * competitive threshold auctions, simultaneous option barriers, simultaneous card rotations,
- * climbing trick loops, and draw-interrupt loops) into pure `Block` primitives from `stdlib/core.ts`.
+ * symmetric & asymmetric simultaneous blind swap via user-declared per-seat temporary `Box`,
+ * competitive threshold auctions, simultaneous option barriers, climbing trick loops,
+ * and draw-interrupt loops) into pure `unigame-vm` v0.7 `Block` primitives from `stdlib/core.ts`.
  */
 
 import {
   Block,
+  Box,
+  Count,
   Guard,
   Seat,
+  Selector,
   type BlockSpec,
+  type CountSource,
   type LoopTerminationSpec,
   type LoopTransferSpec,
   type ScaleTriggerSpec,
@@ -19,7 +24,7 @@ import {
 export const Flows = {
   /**
    * Compiles prior-round loser -> winner highest-card transfer & <=maxRank return
-   * (plus optional team card-count resistance check) purely into `GuardJump` + `SequentialTransfer` basic blocks!
+   * (plus optional team card-count resistance check) purely into `GuardJump` + `PlayerSelect` basic blocks!
    */
   priorOrderExchange(
     prefix: string,
@@ -53,18 +58,25 @@ export const Flows = {
     }
 
     blocks.push(
-      Block.sequentialTransfer(`${prefix}_give_high`, {
-        fromSeat: Seat.priorOrder(-1),
-        toSeat: Seat.priorOrder(0),
-        filter: "HighestEffRankNonWild",
-        visibility: "PublicAll",
+      Block.playerSelect(`${prefix}_give_high`, {
+        mode: { Single: Seat.priorOrder(-1) },
+        fromBox: Box.seatSlot(0, Seat.priorOrder(-1)),
+        toBox: Box.seatSlot(0, Seat.priorOrder(0)),
+        selector: Selector.highestEffRankNonWild(),
+        vis: "PublicAll",
+        recordToSeatMaskVar: 0,
         nextBlock: `${prefix}_return_low`,
       }),
-      Block.sequentialTransfer(`${prefix}_return_low`, {
-        fromSeat: Seat.priorOrder(0),
-        toSeat: Seat.priorOrder(-1),
-        filter: { BaseRankAtMost: opts.returnMaxBaseRank },
-        visibility: "SharedPair",
+      Block.playerSelect(`${prefix}_return_low`, {
+        mode: { Single: Seat.priorOrder(0) },
+        fromBox: Box.seatSlot(0, Seat.priorOrder(0)),
+        toBox: Box.seatSlot(0, Seat.priorOrder(-1)),
+        selector: Selector.items({
+          minCount: Count.fixed(1),
+          maxCount: Count.fixed(1),
+          maxBaseRank: opts.returnMaxBaseRank,
+        }),
+        vis: "SharedPair",
         setPivotTo: Seat.priorOrder(-1),
         nextBlock: opts.nextBlock,
       })
@@ -74,7 +86,58 @@ export const Flows = {
   },
 
   /**
-   * Emits a simultaneous `k`-card rotation barrier block (`Seat[s] -> Seat[(s + offset) % N]`).
+   * Compiles symmetric OR asymmetric (`minCount..maxCount` from `Count.fixed`, `Count.globalVar`, or per-seat `Count.seatVar`)
+   * simultaneous blind swap into 2 universal micro-blocks:
+   *   1. `player` (`SimultaneousAll`): each seat blindly selects items from `SeatSlot(0)` into temporary `SeatSlot(tempSlot)` (`OwnerOnly`).
+   *   2. `keeper` (`MoveBox` with `ring_offset`): atomically delivers `SeatSlot(tempSlot, s) -> SeatSlot(0, (s + offset) % N)` (`OwnerOnly`).
+   */
+  simultaneousBlindSwap(
+    prefix: string,
+    opts: {
+      readonly minCount: CountSource;
+      readonly maxCount?: CountSource;
+      readonly sameGroup?: boolean;
+      readonly groupsMask?: number;
+      readonly offset?: number;
+      readonly tempSlot?: number;
+      readonly nextBlock: string;
+    }
+  ): BlockSpec[] {
+    const tempSlot = opts.tempSlot ?? 2;
+    const offset = opts.offset ?? 1;
+    return [
+      Block.playerSelect(`${prefix}_select_to_tmp`, {
+        mode: "SimultaneousAll",
+        fromBox: Box.seatSlot(0, Seat.current()),
+        toBox: Box.seatSlot(tempSlot, Seat.current()),
+        selector: Selector.items({
+          minCount: opts.minCount,
+          maxCount: opts.maxCount ?? opts.minCount,
+          sameGroup: opts.sameGroup ?? false,
+          groupsMask: opts.groupsMask ?? 0xffff,
+        }),
+        vis: "OwnerOnly",
+        nextBlock: `${prefix}_deliver_ring`,
+      }),
+      Block.keeperOp(`${prefix}_deliver_ring`, {
+        op: {
+          MoveBox: {
+            from_box: Box.seatSlot(tempSlot, Seat.current()),
+            to_box: Box.seatSlot(0, Seat.current()),
+            ring_offset: offset,
+            max_items: null,
+            vis: "OwnerOnly",
+            set_group_reg_from_last: null,
+            set_pivot_to: null,
+          },
+        },
+        nextBlock: opts.nextBlock,
+      }),
+    ];
+  },
+
+  /**
+   * Emits a GPU-accelerated single-block simultaneous `k`-card rotation barrier (`Seat[s] -> Seat[(s + offset) % N]`).
    */
   simultaneousPassCards(
     id: string,

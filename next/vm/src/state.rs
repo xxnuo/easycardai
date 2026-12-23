@@ -24,6 +24,35 @@ pub const fn zone_seat_public(seat: u8) -> u8 {
     14 + seat
 }
 
+#[inline(always)]
+pub const fn zone_seat_box(slot: u8, seat: u8) -> u8 {
+    match slot {
+        0 => 4 + seat,
+        1 => 14 + seat,
+        _ => 26 + seat,
+    }
+}
+
+#[inline(always)]
+pub const fn zone_global_box(box_id: u8) -> u8 {
+    match box_id {
+        0..=3 => box_id,
+        4 => ZONE_STAGING,
+        5 => ZONE_MARKER,
+        _ => 36 + ((box_id.saturating_sub(6)) & 3),
+    }
+}
+
+/// Pure-value cross-episode state packet exported at `Terminal` for multi-game series (`MatchCarry`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchCarry {
+    pub carried_global_vars: Vec<(u8, i32)>,
+    pub carried_seat_vars: Vec<(u8, Vec<i32>)>,
+    pub finish_order: Vec<u8>,
+    pub winning_group: i8,
+    pub money_balances: Vec<i64>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardInst {
@@ -189,10 +218,15 @@ pub struct VmState {
     // 2. Pattern Memory Slots
     pub mem_slots: [MemPlaySlot; MAX_MEM_SLOTS],
 
-    // 3. First-Class Money Ledger, Global Registers & Per-Seat Registers
+    // 3. First-Class Money Ledger, Permissioned Variables & 128-bit Mask Variables
     pub money: MoneyLedger,
     pub regs: [i32; MAX_REGS],
+    pub reg_vis: [u16; MAX_REGS],
     pub seat_regs: [[i32; MAX_SEAT_REGS]; MAX_SEATS],
+    pub seat_reg_vis: [[u16; MAX_SEAT_REGS]; MAX_SEATS],
+    pub seat_masks: [u128; MAX_SEATS],
+    pub box_vis_exist: [u16; MAX_ZONES],
+    pub box_vis_identity: [u16; MAX_ZONES],
 
     // 4. Seat Partition & Completion State
     pub num_seats: u8,
@@ -281,7 +315,12 @@ impl VmState {
             mem_slots: [MemPlaySlot::default(); MAX_MEM_SLOTS],
             money: MoneyLedger::zeroed(),
             regs: [0; MAX_REGS],
+            reg_vis: [0xFFFF; MAX_REGS],
             seat_regs: [[0; MAX_SEAT_REGS]; MAX_SEATS],
+            seat_reg_vis: [[0xFFFF; MAX_SEAT_REGS]; MAX_SEATS],
+            seat_masks: [0; MAX_SEATS],
+            box_vis_exist: [0xFFFF; MAX_ZONES],
+            box_vis_identity: [0xFFFF; MAX_ZONES],
             num_seats: 0,
             active_mask: 0,
             finished_mask: 0,

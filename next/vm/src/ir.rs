@@ -1,11 +1,11 @@
-//! Pure Zero-Prior Virtual Machine IR (`RuleSpec` & `IrOp`).
+//! Pure Zero-Prior Universal Game Virtual Machine IR (`unigame-vm` `RuleSpec` & `IrOp`).
 //!
-//! Built strictly on 5 mathematical/physical First-Class Citizens with ZERO game-specific priors:
-//! 1. `Card` (`CardDef`, `WildSelector`, `RankRemap`, `MarkerWildSpec`): Discrete integer attribute table.
-//! 2. `Zone` (`SetupSpec`, `PartitionMode`, `InitialActorPolicy`): Physical card containers & FOSG visibility masks.
-//! 3. `Money` (`MoneyRuleSpec` & `regs[0..16]`): Solvency-bounded zero-sum ledger, pot, & scalar registers.
-//! 4. `Pattern` (`SubsetPatternSpec`, `PartitionPatternSpec`): Bitboard multiset extraction & exact-cover operators.
-//! 5. `Block` (`BlockSpec`, `BlockKind`, `GuardCond`): Labeled basic-block control-flow graph & turn scheduler.
+//! Built strictly on 5 universal computer-science primitives with ZERO game-specific priors:
+//! 1. `Piece` (`CardDef`, `WildSelector`, `RankRemap`, `GroupRemap`): Conserved discrete item attribute table.
+//! 2. `Box` (`BoxDecl`, `BoxAddr`, `BoxVisSpec`, `SetupSpec`): Permissioned multi-site/bag containers & FOSG visibility.
+//! 3. `Var & Escrow` (`MoneyRuleSpec`, `regs`, `seat_regs`, `MaskVar`): Permissioned variables, `carry` state & zero-sum ledger.
+//! 4. `Matcher` (`ItemSelector`, `SubsetPatternSpec`, `PartitionPatternSpec`): 128-bit hardware subset & partition selectors.
+//! 5. `Automaton` (`BlockSpec` with `KeeperOp`, `RandomOp`, `PlayerSelect`, `GuardJump`): Statically bounded 3-role state machine.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,11 +13,11 @@ use crate::money::MoneyRuleSpec;
 
 pub const MAX_CARDS: usize = 384;
 pub const MAX_TYPES: usize = 128;
-pub const MAX_ZONES: usize = 28;
+pub const MAX_ZONES: usize = 40;
 pub const MAX_SEATS: usize = 10;
 pub const MAX_MEM_SLOTS: usize = 8;
 pub const MAX_REGS: usize = 16;
-pub const MAX_BLOCKS: usize = 32;
+pub const MAX_BLOCKS: usize = 48;
 
 fn default_max_steps() -> u16 {
     600
@@ -153,30 +153,94 @@ pub enum InitialActorPolicy {
     HolderOfCard(u8),
 }
 
-/// Citizen 2 (`Zone` initialization): Shuffles universe `U` into `Source` and deals into addressable `Zone`s.
+/// Universal container/variable visibility permission specification (`Box` & `Var`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BoxVisSpec {
+    HiddenNone,
+    OwnerOnly,
+    SharedPair,
+    #[default]
+    PublicAll,
+    SeatMask(u16),
+}
+
+/// User-declared container (`Box`) with site count, ordering, graph adjacency edges, and dual visibility masks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoxDecl {
+    pub slot: u8,
+    #[serde(default)]
+    pub per_seat: bool,
+    #[serde(default = "default_one_u8")]
+    pub sites: u8,
+    #[serde(default)]
+    pub ordered: bool,
+    #[serde(default)]
+    pub vis_exist: BoxVisSpec,
+    #[serde(default)]
+    pub vis_identity: BoxVisSpec,
+    #[serde(default)]
+    pub edges: Vec<(u8, u8)>,
+}
+
+/// Addressable container (`Box`) reference — either a global box (`0..10`) or a per-seat box slot (`0..=2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BoxAddr {
+    Global(u8),
+    SeatSlot { slot: u8, seat: SeatRef },
+}
+
+/// Target seat group for `KeeperOp` / `SetupSpec` per-seat variable writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SeatTarget {
+    AllSeats,
+    OneSeat(SeatRef),
+    OtherThan(SeatRef),
+}
+
+/// Initial per-seat variable declaration `(target, reg_idx, value, visibility)`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitSeatVarSpec {
+    pub target: SeatTarget,
+    pub reg: u8,
+    pub val: i32,
+    #[serde(default)]
+    pub vis: BoxVisSpec,
+}
+
+/// Citizen 2 (`Box` & `Var` initialization): Shuffles universe `U` into `Box[0]` and initializes containers & variables.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetupSpec {
     #[serde(default)]
     pub shuffle_cluster_kappa: u8,
     pub deal_per_seat: u16,
-    /// Cards dealt face-down into `Aux[0]` (available for transfer to a seat during `Block` execution).
     #[serde(default)]
     pub aux0_cards: u16,
-    /// Cards dealt face-down into `Aux[1]` (isolated blind reserve).
     #[serde(default)]
     pub aux1_cards: u16,
-    /// Unreachable tail reserve kept at the end of `Source`.
     #[serde(default)]
     pub source_tail_reserve: u16,
-    /// Initial scalar register assignments `(reg_idx, value)`.
+    /// User-declared containers (`Box`: `sites`, `edges`, `vis_exist`, `vis_identity`).
+    #[serde(default)]
+    pub boxes: Vec<BoxDecl>,
+    /// Initial global scalar variable assignments `(reg_idx, value)`.
     #[serde(default)]
     pub init_regs: Vec<(u8, i32)>,
+    /// Initial per-seat scalar variable assignments with per-variable visibility permissions.
+    #[serde(default)]
+    pub init_seat_vars: Vec<InitSeatVarSpec>,
+    /// Global variable indices marked `carry = true` for cross-episode `MatchCarry` persistence.
+    #[serde(default)]
+    pub carry_global_vars: Vec<u8>,
+    /// Per-seat variable indices marked `carry = true` for cross-episode `MatchCarry` persistence.
+    #[serde(default)]
+    pub carry_seat_vars: Vec<u8>,
     #[serde(default)]
     pub marker_wild: MarkerWildSpec,
     #[serde(default)]
     pub initial_actor: InitialActorPolicy,
-    /// Optional external seat ordering `[0..N)` carried from an outer series/match.
     #[serde(default)]
     pub prior_order: Vec<u8>,
 }
@@ -276,6 +340,11 @@ pub enum GuardCond {
         min_count: u8,
     },
     RegAtLeast {
+        reg: u8,
+        min_val: i32,
+    },
+    SeatVarAtLeast {
+        seat: SeatRef,
         reg: u8,
         min_val: i32,
     },
@@ -568,28 +637,161 @@ pub enum BlockKind {
         unit_stake: i64,
         rules: Vec<CardBehaviorRule>,
     },
+
+    /// Universal zero-yield `keeper` automatic transition (box move/ring-swap, variable arithmetic, permission flip).
+    KeeperOp {
+        op: KeeperMicroOp,
+        next_block: String,
+    },
+
+    /// Universal zero-yield `random` Nature transition (box shuffle or uniform bounded roll into a permissioned variable).
+    RandomOp {
+        op: RandomMicroOp,
+        next_block: String,
+    },
+
+    /// Universal `player` decision step (`Single` or `SimultaneousAll` barrier) selecting items via `ItemSelector` into a target `Box`.
+    PlayerSelect {
+        mode: PlayerScheduleMode,
+        from_box: BoxAddr,
+        to_box: BoxAddr,
+        selector: ItemSelector,
+        #[serde(default)]
+        vis: BoxVisSpec,
+        #[serde(default)]
+        set_group_reg_from_last: Option<u8>,
+        #[serde(default)]
+        set_pivot_to: Option<SeatRef>,
+        #[serde(default)]
+        record_to_seat_mask_var: Option<u8>,
+        next_block: String,
+    },
+}
+
+/// Dynamic quantity bound (`Fixed(k)`, `GlobalVar(reg)`, or `SeatVar(reg)` evaluated per acting seat).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CountSource {
+    Fixed(u8),
+    GlobalVar(u8),
+    SeatVar(u8),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelectorExtremum {
+    #[default]
+    Any,
+    HighestEffRankNonWild,
+    LowestEffRankNonWild,
+}
+
+fn default_all_groups_mask() -> u16 {
+    0xFFFF
+}
+fn default_min_i16() -> i16 {
+    -32000
+}
+fn default_max_i16() -> i16 {
+    32000
+}
+
+/// Parameterized item multiset predicate decoupling "how many & which items" from control flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemSelector {
+    pub min_count: CountSource,
+    pub max_count: CountSource,
+    #[serde(default)]
+    pub same_group: bool,
+    #[serde(default = "default_all_groups_mask")]
+    pub groups_mask: u16,
+    #[serde(default = "default_min_i16")]
+    pub min_base_rank: i16,
+    #[serde(default = "default_max_i16")]
+    pub max_base_rank: i16,
+    #[serde(default)]
+    pub extremum: SelectorExtremum,
+    #[serde(default)]
+    pub forbid_seat_mask_var: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayerScheduleMode {
+    Single(SeatRef),
+    SimultaneousAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeeperMicroOp {
+    SetGlobalVar {
+        reg: u8,
+        val: i32,
+        #[serde(default)]
+        add: bool,
+        #[serde(default)]
+        vis: BoxVisSpec,
+    },
+    SetSeatVar {
+        target: SeatTarget,
+        reg: u8,
+        val: i32,
+        #[serde(default)]
+        add: bool,
+        #[serde(default)]
+        vis: BoxVisSpec,
+    },
+    SetVisVar {
+        is_seat: bool,
+        target: SeatTarget,
+        reg: u8,
+        vis: BoxVisSpec,
+    },
+    MoveBox {
+        from_box: BoxAddr,
+        to_box: BoxAddr,
+        #[serde(default)]
+        ring_offset: Option<i8>,
+        #[serde(default)]
+        max_items: Option<CountSource>,
+        #[serde(default)]
+        vis: BoxVisSpec,
+        #[serde(default)]
+        set_group_reg_from_last: Option<u8>,
+        #[serde(default)]
+        set_pivot_to: Option<SeatRef>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RandomMicroOp {
+    ShuffleBox {
+        target_box: BoxAddr,
+    },
+    RollVar {
+        #[serde(default)]
+        seat: Option<SeatRef>,
+        reg: u8,
+        min_val: i32,
+        max_val: i32,
+        #[serde(default)]
+        vis: BoxVisSpec,
+    },
 }
 
 fn default_i32_one() -> i32 {
     1
 }
-
 fn default_i32_two() -> i32 {
     2
 }
-
 fn default_i32_four() -> i32 {
     4
 }
-
 fn default_two_u8() -> u8 {
     2
 }
-
 fn default_score_step() -> i32 {
     40
 }
-
 fn default_true() -> bool {
     true
 }
@@ -643,5 +845,17 @@ pub enum IrOp {
     TargetedRuleKernel {
         rules: usize,
         turn_draw: u8,
+    },
+    KeeperMicroStep {
+        op: String,
+        next_pc: u8,
+    },
+    RandomMicroStep {
+        op: String,
+        next_pc: u8,
+    },
+    PlayerSelectStep {
+        mode: String,
+        next_pc: u8,
     },
 }

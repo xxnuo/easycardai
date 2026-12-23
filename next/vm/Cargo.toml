@@ -1,15 +1,15 @@
 [package]
-name = "unicard-vm"
-version = "0.6.0"
+name = "unigame-vm"
+version = "0.7.0"
 edition = "2021"
-description = "Zero-prior universal fixed-deck card game VM built on 5 pure first-class primitives (Card, Zone, Money, Pattern, Block) with external TypeScript stdlib and |V|=1024 pure-integer tokenizer"
+description = "Zero-prior universal imperfect-information game VM (unigame-vm) built on permissioned Boxes, Scoped Vars/Escrow, 128-bit Matchers, and Keeper/Random/Player Automaton with |V|=1024 pure-integer tokenizer"
 
 [[bin]]
-name = "unicard-vm"
+name = "unigame-vm"
 path = "src/main.rs"
 
 [lib]
-name = "unicard_vm"
+name = "unigame_vm"
 path = "src/lib.rs"
 
 [dependencies]

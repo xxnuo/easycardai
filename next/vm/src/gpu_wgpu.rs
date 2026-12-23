@@ -151,7 +151,7 @@ impl GpuComputeEngine {
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
-                    label: Some("unicard-vm-gpu"),
+                    label: Some("unigame-vm-gpu"),
                     required_features: wgpu::Features::empty(),
                     required_limits: wgpu::Limits::downlevel_defaults(),
                     memory_hints: wgpu::MemoryHints::Performance,
@@ -163,12 +163,12 @@ impl GpuComputeEngine {
 
         let shader_src = include_str!("shader_vm.wgsl");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("unicard_shader_vm"),
+            label: Some("unigame_shader_vm"),
             source: wgpu::ShaderSource::Wgsl(shader_src.into()),
         });
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("unicard_bgl"),
+            label: Some("unigame_bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -198,13 +198,13 @@ impl GpuComputeEngine {
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("unicard_pl"),
+            label: Some("unigame_pl"),
             bind_group_layouts: &[&bind_group_layout],
             push_constant_ranges: &[],
         });
 
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("unicard_compute_pipeline"),
+            label: Some("unigame_compute_pipeline"),
             layout: Some(&pipeline_layout),
             module: &shader,
             entry_point: Some("main"),
@@ -272,7 +272,7 @@ impl GpuComputeEngine {
             mapped_at_creation: false,
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("unicard_bg"),
+            label: Some("unigame_bg"),
             layout: bgl,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -337,11 +337,11 @@ impl GpuComputeEngine {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("unicard_enc"),
+                label: Some("unigame_enc"),
             });
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("unicard_cpass"),
+                label: Some("unigame_cpass"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.pipeline);

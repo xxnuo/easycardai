@@ -2238,26 +2238,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "unicard-vm"
-version = "0.6.0"
-dependencies = [
- "boa_engine",
- "bytemuck",
- "oxc_allocator",
- "oxc_ast",
- "oxc_codegen",
- "oxc_parser",
- "oxc_semantic",
- "oxc_span",
- "oxc_transformer",
- "pollster",
- "rayon",
- "serde",
- "serde_json",
- "wgpu",
-]
-
-[[package]]
 name = "unicode-id-start"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2292,6 +2272,26 @@ name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
+
+[[package]]
+name = "unigame-vm"
+version = "0.7.0"
+dependencies = [
+ "boa_engine",
+ "bytemuck",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_codegen",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_transformer",
+ "pollster",
+ "rayon",
+ "serde",
+ "serde_json",
+ "wgpu",
+]
 
 [[package]]
 name = "utf16_iter"

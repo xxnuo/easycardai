@@ -1,6 +1,6 @@
-//! `unigame-vm` v0.8: Pure Zero-Game-Prior Universal Imperfect-Information Game Virtual Machine
-//! built on 5 computer-science primitives (`Piece`, `Box` with `site_id` & graph edges, `Var & Money` with `ALU`,
-//! `Matcher`, and `Automaton` with 4-frame `FrameStack` & Multi-Domain `PlayerYield`),
+//! `unigame-vm` v0.9: Pure Zero-Game-Prior Universal Imperfect-Information Game Virtual Machine
+//! built on 5 computer-science primitives and strictly 7 pure RISC/VPU `BlockKind`s
+//! (`GuardJump`, `KeeperOp`, `RandomOp`, `PlayerSelect`, `CallSub`, `RetSub`, `PlayerYield`),
 //! an external TypeScript standard library (`stdlib/*.ts`), and a `|V| = 1024` Pure-Integer Model Tokenizer.
 
 pub mod compiler;
@@ -110,7 +110,7 @@ mod tests {
             step(&rule, &mut st, VmAction::empty(ActionOp::Pass, actor));
         }
         assert_eq!(st.redeal_count, 1);
-        assert_eq!(st.block_pc, 0);
+        assert_eq!(rule.spec.blocks[st.block_pc as usize].id, "auction_pivot_ask");
         assert!(st.verify_conservation(&rule.expected_type_counts));
 
         // Select expose_private_zone max auction option (`declared_tier == 1`)
@@ -169,8 +169,8 @@ mod tests {
         let rule = CompiledRule::compile(spec).expect("compile guandan_108 basic-block graph");
         assert_eq!(
             rule.spec.blocks.len(),
-            5,
-            "PriorOrderExchange + main loop must compile to 5 pure Basic Blocks!"
+            12,
+            "PriorOrderExchange + main loop must compile to 12 pure RISC Basic Blocks!"
         );
 
         let find_tid = |lbl: &str| -> u8 {
@@ -199,11 +199,11 @@ mod tests {
                 assert!(rule.spec.cards[ret_tid as usize].rank <= 10);
                 step(&rule, &mut st, acts[0]);
 
-                assert_eq!(rule.spec.blocks[st.block_pc as usize].id, "main_play_loop");
+                assert_eq!(rule.spec.blocks[st.block_pc as usize].id, "main_play_loop_yield");
                 assert_eq!(st.current_seat, 3);
                 assert!(st.verify_conservation(&rule.expected_type_counts));
                 tested_exchange = true;
-            } else if cur_blk == "main_play_loop" {
+            } else if cur_blk == "main_play_loop_yield" {
                 assert_eq!(st.current_seat, 0, "GuardJump resistance branch must set pivot to Seat 0!");
                 tested_resist = true;
             }
@@ -262,7 +262,7 @@ mod tests {
             assert_eq!(acts[0].actor, s);
             step(&sc_rule, &mut st, acts[0]);
         }
-        assert_eq!(st.block_pc, 1);
+        assert_eq!(sc_rule.spec.blocks[st.block_pc as usize].id, "bloody_draw_loop_turn");
         assert!(st.verify_conservation(&sc_rule.expected_type_counts));
 
         let mut scratch = Vec::with_capacity(128);
@@ -308,7 +308,7 @@ mod tests {
             pivot_seat: 0,
             partition_group: vec![0, 1, 1],
             current_seat: 0,
-            block_pc: 2,
+            block_pc: rule.spec.blocks.iter().position(|b| b.id == "main_play_loop_yield").unwrap() as u8,
             active_subset: Some(MemPlaySlot {
                 occupied: true,
                 owner_seat: 1,
@@ -405,6 +405,7 @@ mod tests {
               Block,
               Guard,
               Seat,
+              Op,
               type CardDef,
             } from "../stdlib/core";
 
@@ -446,12 +447,41 @@ mod tests {
                   thenBlock: "loop",
                   elseBlock: "loop",
                 }),
-                Block.subsetCompareLoop("loop", {
-                  allowPass: false,
-                  scaleMinTier: 1,
-                  collectStagingScore: true,
-                  transfer: { CapturedScoreDiff: { stake_per_point: 5 } },
+                Block.keeperOp("loop", { op: { ResetSubsetRound: { set_actor_to_pivot: true } }, nextBlock: "loop_y" }),
+                Block.playerYield("loop_y", {
+                  schedule: { Single: Seat.current() },
+                  domain: { VpuSubsetCompare: { allow_pass: false, collect_staging_score: true } },
+                  nextBlock: "loop_br",
                 }),
+                Block.guardJump("loop_br", {
+                  cond: Guard.cmpVars("Eq", Op.lastActionOpCode(), Op.const(0)),
+                  thenBlock: "loop_p",
+                  elseBlock: "loop_ct",
+                }),
+                Block.keeperOp("loop_p", {
+                  op: { AdvanceSubsetPass: { collect_staging_score: true, opposite_priority_offset: null } },
+                  nextBlock: "loop_y",
+                }),
+                Block.guardJump("loop_ct", {
+                  cond: Guard.cmpVars("Ge", Op.lastActionTier(), Op.const(1)),
+                  thenBlock: "loop_sc",
+                  elseBlock: "loop_rt",
+                }),
+                Block.keeperOp("loop_sc", { op: { ScaleMoney: { factor: Op.const(2), is_floor: false } }, nextBlock: "loop_rt" }),
+                Block.keeperOp("loop_rt", {
+                  op: { RouteAfterSubsetEmit: { non_pivot_threshold_reg: null, opposite_priority_offset: null, collect_staging_score: true } },
+                  nextBlock: "loop_dn",
+                }),
+                Block.guardJump("loop_dn", {
+                  cond: Guard.cmpVars("Ge", Op.finishCount(), Op.const(1)),
+                  thenBlock: "loop_st",
+                  elseBlock: "loop_y",
+                }),
+                Block.keeperOp("loop_st", {
+                  op: { SettleMatrix: { rule: { CapturedScoreDiff: { stake_per_point: 5 } } } },
+                  nextBlock: "loop_end",
+                }),
+                Block.keeperOp("loop_end", { op: { SetTerminal: { winning_group_var: null } }, nextBlock: "HALT" }),
               ],
             });
         "#;
@@ -478,7 +508,7 @@ mod tests {
               cards: [Card.def({ label: "A", rank: 1, count: 4 })],
               partitionMode: "Independent",
               setup: Zone.setup({ perSeat: 2 }),
-              blocks: [Block.subsetCompareLoop("main", { transfer: { PivotAsymmetricZeroSum: { unit_stake: 1 } } })],
+              blocks: [Block.keeperOp("main", { op: { SetTerminal: { winning_group_var: null } }, nextBlock: "HALT" })],
             });
         "#;
         assert!(compile_rule_source(bad_field_ts, "bad_field.ts").is_err());
@@ -580,45 +610,66 @@ mod tests {
         for b in &mut spec_b.blocks {
             b.id = id_map[&b.id].clone();
             match &mut b.kind {
-                BlockKind::GuardJump { then_block, else_block, .. } => {
-                    if let Some(nt) = id_map.get(then_block) { *then_block = nt.clone(); }
-                    if let Some(ne) = id_map.get(else_block) { *else_block = ne.clone(); }
+                BlockKind::GuardJump {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    if then_block != "HALT" {
+                        *then_block = id_map[then_block].clone();
+                    }
+                    if else_block != "HALT" {
+                        *else_block = id_map[else_block].clone();
+                    }
                 }
-                BlockKind::CallSub { target_block, return_block, .. } => {
-                    if let Some(nt) = id_map.get(target_block) { *target_block = nt.clone(); }
-                    if let Some(nr) = id_map.get(return_block) { *return_block = nr.clone(); }
+                BlockKind::KeeperOp { next_block, .. }
+                | BlockKind::RandomOp { next_block, .. }
+                | BlockKind::PlayerSelect { next_block, .. } => {
+                    if next_block != "HALT" {
+                        *next_block = id_map[next_block].clone();
+                    }
+                }
+                BlockKind::CallSub {
+                    target_block,
+                    return_block,
+                    ..
+                } => {
+                    if target_block != "HALT" {
+                        *target_block = id_map[target_block].clone();
+                    }
+                    if return_block != "HALT" {
+                        *return_block = id_map[return_block].clone();
+                    }
                 }
                 BlockKind::RetSub { fallback_block } => {
-                    if let Some(nf) = id_map.get(fallback_block) { *fallback_block = nf.clone(); }
+                    if !fallback_block.is_empty() && fallback_block != "HALT" {
+                        *fallback_block = id_map[fallback_block].clone();
+                    }
                 }
-                BlockKind::PlayerYield { schedule, next_block, .. } => {
-                    if let Some(nx) = id_map.get(next_block) { *next_block = nx.clone(); }
+                BlockKind::PlayerYield {
+                    schedule,
+                    next_block,
+                    ..
+                } => {
+                    if next_block != "HALT" {
+                        *next_block = id_map[next_block].clone();
+                    }
                     if let crate::ir::YieldSchedule::PriorityInterrupt {
                         on_all_pass_block,
                         push_return_block,
                         ..
                     } = schedule
                     {
-                        if let Some(na) = id_map.get(on_all_pass_block) {
-                            *on_all_pass_block = na.clone();
+                        if on_all_pass_block != "HALT" {
+                            *on_all_pass_block = id_map[on_all_pass_block].clone();
                         }
-                        if let Some(Some(nr)) = push_return_block.as_ref().map(|r| id_map.get(r)) {
-                            *push_return_block = Some(nr.clone());
+                        if let Some(rb) = push_return_block {
+                            if rb != "HALT" {
+                                *rb = id_map[rb].clone();
+                            }
                         }
                     }
                 }
-                BlockKind::SequentialTransferCard { next_block, .. }
-                | BlockKind::SimultaneousRotateCards { next_block, .. }
-                | BlockKind::SequentialAuction { next_block, .. }
-                | BlockKind::SimultaneousOptions { next_block, .. }
-                | BlockKind::SecretPartitionAssign { next_block, .. }
-                | BlockKind::Aux0Exchange { next_block, .. }
-                | BlockKind::KeeperOp { next_block, .. }
-                | BlockKind::RandomOp { next_block, .. }
-                | BlockKind::PlayerSelect { next_block, .. } => {
-                    if let Some(nx) = id_map.get(next_block) { *next_block = nx.clone(); }
-                }
-                _ => {}
             }
         }
         let rule_a = CompiledRule::compile(spec_a).unwrap();
@@ -728,7 +779,7 @@ mod tests {
         use crate::tokenizer::{encode_episode_observation, SymmetryPermuter, VOCAB_SIZE};
 
         let ts_128t_324c = r#"
-            import { defineProgram, Card, Wild, Zone, Money, Pattern, Block, type CardDef } from "../stdlib/core";
+            import { defineProgram, Card, Wild, Zone, Money, Pattern, Flows, type CardDef } from "../stdlib";
             const cards: CardDef[] = [];
             for (let t = 0; t < 128; t++) {
               cards.push(Card.def({
@@ -748,8 +799,8 @@ mod tests {
                 Pattern.uniformScale({ name: "3+", bucket: 14, minLen: 3, maxLen: 6, tierBase: 1 }),
               ],
               setup: Zone.setup({ perSeat: 54 }),
-              blocks: [Block.subsetCompareLoop("play", {
-                allowPass: true, termination: "PartitionGroupAllFinished",
+              blocks: [Flows.climbingLoop("play", {
+                allowPass: true, finishAllInGroup: true,
                 transfer: { PartitionFinishOrder: { both_top_stake: 60, first_third_stake: 30, first_last_stake: 0 } },
               })],
             });
@@ -1277,4 +1328,51 @@ mod tests {
             assert_eq!(fin.money.net_delta[..2].iter().sum::<i64>() + fin.money.rake_collected, 0);
         }
     }
+
+    #[test]
+    fn test_v09_all_14_games_pure_7_block_risc_isa() {
+        let ws = locate_workspace_root(None);
+        let games_dir = ws.join("games");
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&games_dir)
+            .expect("read games dir")
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ts"))
+            .collect();
+        paths.sort();
+        assert_eq!(paths.len(), 14);
+
+        let mut gpu_count = 0usize;
+        let mut scratch = Vec::new();
+        for path in &paths {
+            let rule = compile_ts_file(path)
+                .unwrap_or_else(|e| panic!("failed to compile {:?}: {}", path, e));
+            assert!(!rule.spec.blocks.is_empty());
+            for blk in &rule.spec.blocks {
+                assert!(matches!(
+                    blk.kind,
+                    BlockKind::GuardJump { .. }
+                        | BlockKind::KeeperOp { .. }
+                        | BlockKind::RandomOp { .. }
+                        | BlockKind::PlayerSelect { .. }
+                        | BlockKind::CallSub { .. }
+                        | BlockKind::RetSub { .. }
+                        | BlockKind::PlayerYield { .. }
+                ));
+            }
+            if rule.gpu_compatible {
+                gpu_count += 1;
+            }
+            for seed in 0..8u64 {
+                let s = new_episode(&rule, 0x0900_0000 + seed);
+                let mut rng = FastRng::from_seed(0x0900_CAFE ^ seed);
+                let (steps, fin) = rollout_to_end(&rule, s, &mut rng, &mut scratch);
+                assert!(steps > 0 && fin.is_terminal(), "game '{}' failed rollout", rule.spec.title);
+                assert!(fin.verify_conservation(&rule.expected_type_counts));
+                let net_sum: i64 = fin.money.net_delta[..(rule.spec.num_seats as usize)].iter().sum();
+                assert_eq!(net_sum + fin.money.pot + fin.money.rake_collected, 0, "zero-sum violated in '{}'", rule.spec.title);
+            }
+        }
+        assert_eq!(gpu_count, 8, "all 8 <=4-seat VPU games must be GPU-compatible");
+    }
+
 }

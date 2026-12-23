@@ -260,7 +260,6 @@ pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmSt
     if let Some(lp) = snap.active_subset {
         st.mem_slots[MEM_ACTIVE_SUBSET] = lp;
     }
-    st.drawn_this_turn = st.zone_totals[zone_seat_private(st.current_seat) as usize] % 3 == 2;
     Ok(st)
 }
 

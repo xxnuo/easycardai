@@ -1,5 +1,5 @@
 import {
-  Block,
+  Flows,
   Card,
   Cards,
   defineProgram,
@@ -51,20 +51,21 @@ export default defineProgram({
     initialActor: "Random",
   }),
   blocks: [
-    Block.sequentialAuction("declare_pivot", {
+    Flows.auction1vRest("declare_pivot", {
       maxLevel: 4,
       overbidScale: 1,
       exposeAux0Public: false,
+      preserveTeams: true,
       redealOnAllPassMax: 2,
       nextBlock: "bury_aux0",
     }),
-    Block.aux0Exchange("bury_aux0", {
+    Flows.aux0Exchange("bury_aux0", {
       depositCount: 8,
       setGroupRegFromLast: 1,
       nextBlock: "trick_play",
     }),
-    Block.trickFollowLoop("trick_play", {
-      trumpGroup: 4,
+    Flows.trickFollowLoop("trick_play", {
+      dominantGroup: 4,
       aux0MultSingle: 2,
       aux0MultPair: 4,
       nonPivotTargetScore: 80,

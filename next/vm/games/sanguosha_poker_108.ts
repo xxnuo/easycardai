@@ -1,5 +1,5 @@
 import {
-  Block,
+  Flows,
   Card,
   defineProgram,
   Money,
@@ -105,27 +105,22 @@ export default defineProgram({
   cards: Card.reindex(rawCards),
   partitionMode: "DynamicPivotVsRest",
   money: Money.ledger({ initial: 0, ante: 0, allowNegative: true, multCap: 64 }),
+  behaviorRules: rules,
   setup: Zone.setup({ perSeat: 4, initialActor: "Random" }),
   blocks: [
-    Block.secretPartitionAssign("assign_identities", {
-      mode: {
-        ShuffledRoles: {
-          pivot_public: true,
-          // 0=主忠阵营(主1+忠1), 1=反贼阵营(2人), 2=内奸阵营(1人)
-          role_groups: [0, 0, 1, 1, 2],
-          pivot_init_seat_regs: [[0, 5], [1, 5], [2, 1]],
-          other_init_seat_regs: [[0, 4], [1, 4], [2, 1]],
-        },
-      },
+    Flows.assignShuffledRoles("assign_identities", {
+      pivotPublic: true,
+      roleGroups: [0, 0, 1, 1, 2],
+      pivotInitSeatRegs: [[0, 5], [1, 5], [2, 1]],
+      otherInitSeatRegs: [[0, 4], [1, 4], [2, 1]],
       nextBlock: "sgs_main_loop",
     }),
-    Block.targetedRuleLoop("sgs_main_loop", {
+    Flows.targetedRuleLoop("sgs_main_loop", {
       turnDrawCount: 2,
       dyingRescueTag: 2,
       bountyDrawOnGroup1Elim: 3,
       wipePivotOnGroup0Elim: true,
       unitStake: 30,
-      rules,
     }),
   ],
 });

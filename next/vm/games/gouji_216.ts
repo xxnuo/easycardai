@@ -1,5 +1,5 @@
 import {
-  Block,
+  Flows,
   Cards,
   defineProgram,
   Money,
@@ -54,14 +54,12 @@ export default defineProgram({
     initialActor: "Random",
   }),
   blocks: [
-    Block.subsetCompareLoop("gouji_main_loop", {
+    Flows.climbingLoop("gouji_main_loop", {
       allowPass: true,
       scaleMinTier: 3,
-      // id=0 为点数 "3"：手牌尚有非 3 牌时禁止打出，仅允许最后一手收尾（憋三）
       lockedCardIds: [0],
-      // 首引出牌后优先路由至对头座位 (actor + 3) % 6 迎战
       oppositePriorityOffset: 3,
-      termination: "PartitionGroupAllFinished",
+      finishAllInGroup: true,
       transfer: Transfers.groupFinishOrder(30, 20, 10),
     }),
   ],

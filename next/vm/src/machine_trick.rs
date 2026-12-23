@@ -1,16 +1,13 @@
-//! Pure Zero-Prior Extended Basic-Block Kernels (Part A):
-//! `SecretPartitionAssign`, `Aux0Exchange`, and `TrickFollowLoop`.
+//! Pure Zero-Prior VPU Group-Follow & Trick-Round Kernel Helpers
+//! (invoked by `KeeperMicroOp::{ResetTrickRound, CompleteTrickRound, SettleMatrix}` & `YieldDomain::VpuGroupTrickPlay`).
 
 use crate::compiler::CompiledRule;
-use crate::ir::{SecretAssignMode, MAX_REGS, MAX_SEATS, MAX_TYPES};
-use crate::machine::{
-    enter_block_public, expose_zone_to_mask_public, move_cards_by_type_public,
-    move_inst_direct_public, refresh_dynamic_attrs,
-};
+use crate::ir::{MAX_SEATS, MAX_TYPES};
+use crate::machine::{expose_zone_to_mask_public, move_cards_by_type_public};
 use crate::simd_ops::FastRng;
 use crate::state::{
-    zone_seat_private, ActionOp, MemPlaySlot, PendingMode, VmAction, VmState, MAX_SEAT_REGS,
-    MEM_ACTIVE_SUBSET, ZONE_AUX0, ZONE_PUBLIC,
+    zone_seat_private, ActionOp, MemPlaySlot, VmAction, VmState, MEM_ACTIVE_SUBSET, ZONE_AUX0,
+    ZONE_PUBLIC,
 };
 
 pub(crate) fn state_rng(st: &VmState, salt: u64) -> FastRng {
@@ -26,164 +23,24 @@ pub(crate) fn state_rng(st: &VmState, salt: u64) -> FastRng {
     FastRng::from_seed(h)
 }
 
-pub fn exec_secret_partition_assign(
-    rule: &CompiledRule,
-    st: &mut VmState,
-    mode: &SecretAssignMode,
-) {
-    let n = st.num_seats as usize;
-    let pub_all = st.public_mask_all();
-
-    match mode {
-        SecretAssignMode::ByCardHolders {
-            pivot_card,
-            ally_card,
-            solo_stake_scale,
-        } => {
-            let mut pivot = st.pivot_seat;
-            for s in 0..st.num_seats {
-                if st.zone_counts[zone_seat_private(s) as usize][*pivot_card as usize] > 0 {
-                    pivot = s;
-                    break;
-                }
-            }
-            let mut ally = pivot;
-            for s in 0..st.num_seats {
-                if st.zone_counts[zone_seat_private(s) as usize][*ally_card as usize] > 0 {
-                    ally = s;
-                    break;
-                }
-            }
-            st.pivot_seat = pivot;
-            st.current_seat = pivot;
-            for s in 0..n {
-                if s as u8 == pivot {
-                    st.partition_group[s] = 0;
-                    st.partition_known_mask[s] = pub_all;
-                } else if s as u8 == ally {
-                    st.partition_group[s] = 0;
-                    st.partition_known_mask[s] = 1u16 << s;
-                } else {
-                    st.partition_group[s] = 1;
-                    st.partition_known_mask[s] = 1u16 << s;
-                }
-            }
-            if ally == pivot && *solo_stake_scale > 1 {
-                st.money.scale_global(&rule.spec.money, *solo_stake_scale);
-            }
-        }
-        SecretAssignMode::ShuffledRoles {
-            pivot_public,
-            role_groups,
-            pivot_init_seat_regs,
-            other_init_seat_regs,
-        } => {
-            let mut rng = state_rng(st, 0x5EC2_E701_A551_6B00);
-            let mut perm: [usize; MAX_SEATS] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-            for i in (1..n).rev() {
-                let j = rng.next_bounded(i + 1);
-                perm.swap(i, j);
-            }
-            let pivot = perm[0] as u8;
-            st.pivot_seat = pivot;
-            st.current_seat = pivot;
-            st.turn_owner = pivot;
-
-            for (role_idx, &seat_usize) in perm[..n].iter().enumerate() {
-                st.partition_group[seat_usize] = role_groups[role_idx];
-                st.partition_known_mask[seat_usize] = if role_idx == 0 && *pivot_public {
-                    pub_all
-                } else {
-                    1u16 << seat_usize
-                };
-                let inits = if role_idx == 0 {
-                    pivot_init_seat_regs
-                } else {
-                    other_init_seat_regs
-                };
-                for &(r, val) in inits {
-                    if (r as usize) < MAX_SEAT_REGS {
-                        st.seat_regs[seat_usize][r as usize] = val;
-                    }
-                }
-            }
-        }
+pub fn reset_trick_round(st: &mut VmState, set_leader_to_pivot: bool) {
+    if set_leader_to_pivot {
+        st.trick_leader = st.pivot_seat;
+        st.current_seat = st.pivot_seat;
     }
-}
-
-pub fn enter_aux0_exchange(st: &mut VmState) {
-    let pivot = st.pivot_seat;
-    let dst = zone_seat_private(pivot);
-    let vis = 1u16 << pivot;
-    for idx in 0..(st.num_cards as usize) {
-        if st.instances[idx].zone_id == ZONE_AUX0 {
-            move_inst_direct_public(st, idx, dst, vis);
-        }
-    }
-    st.aux0_deposited = 0;
-    st.pending_mode = PendingMode::Sequential;
-    st.current_seat = pivot;
-}
-
-pub fn legal_actions_aux0_exchange(rule: &CompiledRule, st: &VmState, out: &mut Vec<VmAction>) {
-    let actor = st.current_seat;
-    let hz = zone_seat_private(actor) as usize;
-    let mut pm = st.zone_presence[hz];
-    while pm != 0 {
-        let tid = pm.trailing_zeros() as u8;
-        let mut a = VmAction::empty(ActionOp::TransferCards, actor);
-        a.macro_bucket = 1;
-        a.declared_key = st.eff_rank[tid as usize];
-        a.push_card(tid, 1);
-        out.push(a);
-        pm &= pm - 1;
-    }
-    if out.is_empty() && rule.num_types > 0 {
-        out.push(VmAction::empty(ActionOp::Pass, actor));
-    }
-}
-
-pub fn step_aux0_exchange(
-    rule: &CompiledRule,
-    st: &mut VmState,
-    action: VmAction,
-    deposit_count: u8,
-    set_group_reg_from_last: Option<u8>,
-    next_pc: u8,
-    ev_cards: &mut Vec<(u8, u8)>,
-) -> String {
-    let actor = st.current_seat;
-    if action.num_pairs > 0 {
-        let (tid, cnt) = action.pairs[0];
-        let take = cnt.max(1);
-        move_cards_by_type_public(st, zone_seat_private(actor), ZONE_AUX0, tid, take, 1u16 << actor);
-        ev_cards.push((tid, take));
-        st.aux0_deposited = st.aux0_deposited.saturating_add(take);
-        if st.aux0_deposited >= deposit_count {
-            if let Some(greg) = set_group_reg_from_last {
-                if (greg as usize) < MAX_REGS && st.regs[greg as usize] < 0 {
-                    let g = rule.spec.cards[tid as usize].group;
-                    if g >= 0 {
-                        st.regs[greg as usize] = g as i32;
-                        refresh_dynamic_attrs(rule, st);
-                    }
-                }
-            }
-            enter_block_public(rule, st, next_pc);
-            return format!("Seat {} completed Aux0 deposit ({}/{})", actor, st.aux0_deposited, deposit_count);
-        }
-    } else {
-        enter_block_public(rule, st, next_pc);
-    }
-    format!("Seat {} deposited card into Aux0 ({}/{})", actor, st.aux0_deposited, deposit_count)
-}
-
-pub fn enter_trick_follow(st: &mut VmState) {
-    st.pending_mode = PendingMode::Sequential;
-    st.trick_leader = st.pivot_seat;
-    st.current_seat = st.pivot_seat;
     st.trick_plays_taken = 0;
     st.staging_score_acc = 0;
+    st.mem_slots[MEM_ACTIVE_SUBSET] = MemPlaySlot::default();
+}
+
+pub fn complete_trick_round(st: &mut VmState) {
+    let winner = st.trick_best_seat;
+    st.captured_scores[winner as usize] += st.staging_score_acc;
+    st.staging_score_acc = 0;
+    st.trick_plays_taken = 0;
+    st.mem_slots[MEM_ACTIVE_SUBSET] = MemPlaySlot::default();
+    st.trick_leader = winner;
+    st.current_seat = winner;
 }
 
 fn group_sorted_ranks(rule: &CompiledRule, st: &VmState, target_eff_group: i16) -> ([i16; 48], usize) {
@@ -249,7 +106,7 @@ fn emit_group_pair_chains(
 pub fn legal_actions_trick_follow(
     rule: &CompiledRule,
     st: &VmState,
-    trump_group: i16,
+    dominant_group: i16,
     out: &mut Vec<VmAction>,
 ) {
     let actor = st.current_seat;
@@ -407,10 +264,10 @@ pub fn legal_actions_trick_follow(
         return;
     }
 
-    if g_lead != trump_group {
+    if g_lead != dominant_group {
         if k_req == 1 {
             for tid in 0..rule.num_types {
-                if hcounts[tid] > 0 && st.eff_group[tid] == trump_group {
+                if hcounts[tid] > 0 && st.eff_group[tid] == dominant_group {
                     let mut a = VmAction::empty(ActionOp::EmitSubset, actor);
                     a.macro_bucket = 1;
                     a.declared_tier = 1;
@@ -422,7 +279,7 @@ pub fn legal_actions_trick_follow(
             }
         } else if tup == 2 && clen == 1 {
             for tid in 0..rule.num_types {
-                if hcounts[tid] >= 2 && st.eff_group[tid] == trump_group {
+                if hcounts[tid] >= 2 && st.eff_group[tid] == dominant_group {
                     let mut a = VmAction::empty(ActionOp::EmitSubset, actor);
                     a.macro_bucket = 2;
                     a.declared_tier = 2;
@@ -433,13 +290,13 @@ pub fn legal_actions_trick_follow(
                 }
             }
         } else if tup == 2 && clen >= 2 {
-            emit_group_pair_chains(rule, st, actor, hcounts, trump_group, clen, out);
+            emit_group_pair_chains(rule, st, actor, hcounts, dominant_group, clen, out);
         }
     }
 
     if k_req == 1 {
         for tid in 0..rule.num_types {
-            if hcounts[tid] > 0 && (g_lead == trump_group || st.eff_group[tid] != trump_group) {
+            if hcounts[tid] > 0 && (g_lead == dominant_group || st.eff_group[tid] != dominant_group) {
                 let mut a = VmAction::empty(ActionOp::EmitSubset, actor);
                 a.declared_key = -1;
                 a.push_card(tid as u8, 1);
@@ -495,20 +352,15 @@ fn emit_tactical_fillers(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn step_trick_follow(
+#[inline]
+pub fn apply_vpu_group_trick_play(
     rule: &CompiledRule,
     st: &mut VmState,
     action: VmAction,
-    trump_group: i16,
-    aux0_mult_single: i32,
-    aux0_mult_pair: i32,
-    non_pivot_target_score: i32,
-    score_step: i32,
-    unit_stake: i64,
-    ev_cards: &mut Vec<(u8, u8)>,
-) -> String {
-    let actor = st.current_seat;
+    dominant_group: i16,
+    mut ev_cards: Option<&mut Vec<(u8, u8)>>,
+) {
+    let actor = action.actor;
     let pub_all = st.public_mask_all();
     let src = zone_seat_private(actor);
 
@@ -524,7 +376,9 @@ pub fn step_trick_follow(
         }
         st.staging_score_acc += (rule.spec.cards[tid as usize].score as i32) * (cnt as i32);
         move_cards_by_type_public(st, src, ZONE_PUBLIC, tid, cnt, pub_all);
-        ev_cards.push((tid, cnt));
+        if let Some(ev) = ev_cards.as_deref_mut() {
+            ev.push((tid, cnt));
+        }
     }
     st.emit_counts[actor as usize] = st.emit_counts[actor as usize].saturating_add(1);
 
@@ -535,7 +389,7 @@ pub fn step_trick_follow(
         st.trick_chain_len = (action.param.max(1)) as u8;
         st.trick_card_count = action.total_cards;
         st.trick_best_seat = actor;
-        st.trick_best_is_trump = play_grp == trump_group;
+        st.trick_best_is_dom = play_grp == dominant_group;
         st.trick_best_key = action.declared_key;
         st.mem_slots[MEM_ACTIVE_SUBSET] = MemPlaySlot {
             occupied: true,
@@ -550,14 +404,14 @@ pub fn step_trick_follow(
     } else if all_same_group
         && action.declared_tier == st.trick_tuple_size
         && (action.param as u8) == st.trick_chain_len
-        && (play_grp == st.trick_lead_group || play_grp == trump_group)
+        && (play_grp == st.trick_lead_group || play_grp == dominant_group)
     {
-        let is_trump = play_grp == trump_group;
-        if (is_trump && !st.trick_best_is_trump)
-            || (is_trump == st.trick_best_is_trump && action.declared_key > st.trick_best_key)
+        let is_dom = play_grp == dominant_group;
+        if (is_dom && !st.trick_best_is_dom)
+            || (is_dom == st.trick_best_is_dom && action.declared_key > st.trick_best_key)
         {
             st.trick_best_seat = actor;
-            st.trick_best_is_trump = is_trump;
+            st.trick_best_is_dom = is_dom;
             st.trick_best_key = action.declared_key;
             st.mem_slots[MEM_ACTIVE_SUBSET].owner_seat = actor;
             st.mem_slots[MEM_ACTIVE_SUBSET].primary_key = action.declared_key;
@@ -565,24 +419,18 @@ pub fn step_trick_follow(
     }
 
     st.trick_plays_taken += 1;
-    if st.trick_plays_taken < st.num_seats {
-        st.current_seat = (actor + 1) % st.num_seats;
-        return format!("Seat {} trick play ({}/{})", actor, st.trick_plays_taken, st.num_seats);
-    }
+}
 
-    let winner = st.trick_best_seat;
-    let pts_won = st.staging_score_acc;
-    st.captured_scores[winner as usize] += pts_won;
-    st.staging_score_acc = 0;
-    st.trick_plays_taken = 0;
-    st.mem_slots[MEM_ACTIVE_SUBSET] = MemPlaySlot::default();
-
-    if (0..st.num_seats).any(|s| st.zone_totals[zone_seat_private(s) as usize] > 0) {
-        st.trick_leader = winner;
-        st.current_seat = winner;
-        return format!("Seat {} won trick (+{} pts)", winner, pts_won);
-    }
-
+pub fn settle_captured_trick_scores(
+    rule: &CompiledRule,
+    st: &mut VmState,
+    aux0_mult_single: i32,
+    aux0_mult_pair: i32,
+    non_pivot_target_score: i32,
+    score_step: i32,
+    unit_stake: i64,
+) {
+    let pub_all = st.public_mask_all();
     expose_zone_to_mask_public(st, ZONE_AUX0, pub_all);
     let mut aux0_pts = 0i32;
     for tid in 0..rule.num_types {
@@ -591,6 +439,7 @@ pub fn step_trick_follow(
             aux0_pts += (rule.spec.cards[tid].score as i32) * (c as i32);
         }
     }
+    let winner = st.trick_best_seat;
     let pivot_grp = st.partition_group[st.pivot_seat as usize];
     if aux0_pts > 0 && st.partition_group[winner as usize] != pivot_grp {
         let mult = if st.trick_tuple_size >= 2 {
@@ -598,48 +447,60 @@ pub fn step_trick_follow(
         } else {
             aux0_mult_single
         };
-        st.captured_scores[winner as usize] += aux0_pts * mult;
+        st.captured_scores[winner as usize] += aux0_pts * mult.max(1);
     }
 
-    let non_pivot_total: i32 = (0..(st.num_seats as usize))
-        .filter(|&s| st.partition_group[s] != pivot_grp)
-        .map(|s| st.captured_scores[s])
-        .sum();
-    let step_div = score_step.max(1);
-    let (pivot_won, levels) = if non_pivot_total >= non_pivot_target_score {
-        (false, 1 + (non_pivot_total - non_pivot_target_score) / step_div)
+    let mut non_pivot_pts = 0i32;
+    let mut non_pivot_grp = 1u8;
+    for s in 0..(st.num_seats as usize) {
+        if st.partition_group[s] != pivot_grp {
+            non_pivot_pts += st.captured_scores[s];
+            non_pivot_grp = st.partition_group[s];
+        }
+    }
+
+    let step = score_step.max(1);
+    let (win_grp, levels) = if non_pivot_pts >= non_pivot_target_score {
+        (non_pivot_grp, 1 + (non_pivot_pts - non_pivot_target_score) / step)
     } else {
-        let bonus = i32::from(non_pivot_total == 0);
-        (true, 1 + bonus + (non_pivot_target_score - 1 - non_pivot_total).max(0) / step_div)
-    };
-    let win_grp = if pivot_won {
-        pivot_grp
-    } else {
-        (0..(st.num_seats as usize))
-            .map(|s| st.partition_group[s])
-            .find(|&g| g != pivot_grp)
-            .unwrap_or(1)
+        let diff = non_pivot_target_score - non_pivot_pts;
+        let lv = if non_pivot_pts == 0 { 3 } else { 1 + (diff - 1) / step };
+        (pivot_grp, lv)
     };
     st.winning_group = win_grp as i8;
 
     let stake = unit_stake
         .saturating_mul(levels.max(1) as i64)
-        .saturating_mul(st.money.global_mult as i64);
-    let mut owed = [[0i64; MAX_SEATS]; MAX_SEATS];
-    let (mut winners, mut losers) = (Vec::new(), Vec::new());
+        .saturating_mul(st.money.global_mult.max(1) as i64);
+    let mut mat = [[0i64; MAX_SEATS]; MAX_SEATS];
+    let mut winners = [0usize; MAX_SEATS];
+    let mut losers = [0usize; MAX_SEATS];
+    let (mut nw, mut nl) = (0usize, 0usize);
+    let mut win_mask = 0u16;
     for s in 0..(st.num_seats as usize) {
         if st.partition_group[s] == win_grp {
-            winners.push(s);
+            winners[nw] = s;
+            nw += 1;
+            win_mask |= 1u16 << s;
         } else {
-            losers.push(s);
+            losers[nl] = s;
+            nl += 1;
         }
     }
-    if !winners.is_empty() {
-        for (i, l) in losers.into_iter().enumerate() {
-            owed[l][winners[i % winners.len()]] = stake;
+    if nw > 0 {
+        if nw == nl {
+            for i in 0..nl {
+                mat[losers[i]][winners[i]] = stake;
+            }
+        } else {
+            let each = (stake / (nw as i64)).max(1);
+            for &l in &losers[..nl] {
+                for &w in &winners[..nw] {
+                    mat[l][w] = each;
+                }
+            }
         }
     }
-    st.money.transfer_matrix(&rule.spec.money, &owed);
-    st.pending_mode = PendingMode::Terminal;
-    format!("Final trick Seat {} | non-pivot score={} -> group {} wins ({}x)", winner, non_pivot_total, win_grp, levels)
+    st.money.transfer_matrix(&rule.spec.money, &mat);
+    st.money.award_pot(win_mask);
 }

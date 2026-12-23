@@ -1,6 +1,6 @@
 # UniGame-VM 历代性能基线与无回退验证台账
 
-本文档记录 `unigame-vm` 从最早 Rust 硬编码预置版（`v0.2`）到外部 TypeScript 固定宏块版（`v0.6`）再到无先验通用自动机微指令版（`v0.7`）的同机多轮交替（ABABAB）实测数据，作为后续 `v0.8 -> v1.0` 持续迭代的性能对比基准与无回退门禁（机器可读原始数值同步保存在 `next/docs/baselines/perf_ledger.json`）。
+本文档记录 `unigame-vm` 从最早 Rust 硬编码预置版（`v0.2`）、外部 TypeScript 固定宏块版（`v0.6`）、无先验通用自动机微指令版（`v0.7`）、实体级属性与金钱账本版（`v0.8`）到 **纯 7-Block RISC/VPU 内核拆解版（`v0.9.0`）** 的同机多轮实测数据，作为后续 `v1.0` 持续迭代的性能对比基准与无回退门禁（机器可读原始数值同步保存在 `next/docs/baselines/perf_ledger.json`）。
 
 ## 1. 测试方法与基础指标对比（`wa` 节点同机 3 轮交替中位数）
 
@@ -55,3 +55,35 @@
    - 全量 `--release` 单元测试 `100%` 通过（守恒性 + 零和账本 + FOSG 隐藏掩码 + `|V|=1024` 范围校验）。
    - `KERNEL_LEAK_HITS == 0`（内核与 `stdlib/core.ts` 零游戏专有词汇）。
    - 同机 3 轮交替 `16,384` 局基准：单核 `1T` 几何平均退化不得超过 `5%`，异构最优后端整体吞吐不得出现非预期回退（> `10%` 需在台账中给出明确缓存/指令归因）。
+
+## 6. `v0.9.0` 纯 7-Block RISC/VPU 内核拆解全量 14 款游戏基线（`wa` 节点 · 3 轮中位数）
+
+`v0.9.0` 彻底移除了内核与 `stdlib/core.ts` 中全部 **10 种旧复合宏 `BlockKind`**（`SequentialTransferCard`、`SimultaneousRotateCards`、`SequentialAuction`、`SimultaneousOptions`、`SecretPartitionAssign`、`Aux0Exchange`、`SubsetCompareLoop`、`DrawInterruptLoop`、`TrickFollowLoop`、`TargetedRuleLoop`），全部控制流拆解为外部 `stdlib/flows.ts` 生成的 **7 种纯 RISC/VPU 基本块**（`GuardJump`、`KeeperOp`、`RandomOp`、`PlayerSelect`、`CallSub`、`RetSub`、`PlayerYield`），并将 WGSL GPU 解释器扩展至 **64 基本块**（`128 × vec4<i32>`）纯 RISC 预循环 CFG + VPU 主循环。
+
+- **构建与审计指标**：
+  - Release 二进制体积：`16,861,928 bytes`（较 `v0.8` `16,816,976 bytes` 仅 `+0.27%`；`VmState` 删除宏块死字段后缩减约 `116 bytes`，并引入零堆分配 `step_fast` 热路径）。
+  - 全量 14 款外部 TS 游戏 `check-ts games`（3 轮中位数）：`177.02 ms`（**`12.64 ms/款`**，覆盖展开后的 `11..95` 个纯 RISC 基本块与 `285..1542` 个 `|V|=1024` 闭集 IR Token）。
+  - 单元测试与零先验审计：`RUSTFLAGS="-C target-cpu=native" cargo test --release` **`22 passed; 0 failed`（`0.60s`）**，**`KERNEL_LEAK_HITS = 0`**。
+- **几何平均吞吐对比（`16,384` 局 · 3 轮中位数）**：
+  - 对比 `v0.7`（`442ee06`，同批 12 款游戏）：单核 `1T` **`+16.14%`**，多核 `16T` **`+68.83%`**，最优后端 `BEST` **`+18.83%`**。
+  - 对比 `v0.8`（`79fe692`，共享基线游戏）：单核 `1T` **`+14.39%`**。
+
+| 游戏脚本 | 基本块数 | IR Tokens | `1T` (`M/s`) | `16T` (`M/s`) | `GPU` (`M/s`) | `HYB` (`M/s`) | `v0.9.0` 最优 (`后端`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dice_cup_clash_36` | 44 | 617 | 1.85 | 18.69 | 48.38 | **52.49** | **52.49 (HYB)** |
+| `asymmetric_blind_swap_54` | 48 | 774 | 0.74 | 7.68 | 28.72 | **41.96** | **41.96 (HYB)** |
+| `board_graph_tactics_16` | 19 | 285 | 4.62 | **37.87** | - | - | **37.87 (16T)** |
+| `doudizhu_54` | 41 | 753 | 0.80 | 8.20 | 33.55 | **35.68** | **35.68 (HYB)** |
+| `doudizhu_2p_46` | 40 | 720 | 0.60 | 6.00 | 30.12 | **35.14** | **35.14 (HYB)** |
+| `sanguosha_poker_108` | 16 | 1220 | 3.12 | **32.06** | - | - | **32.06 (16T)** |
+| `spatial_grid_line_36` | 12 | 556 | 0.26 | 2.74 | 22.40 | **30.16** | **30.16 (HYB)** |
+| `guandan_108` | 12 | 795 | 0.70 | 7.35 | 21.48 | **27.76** | **27.76 (HYB)** |
+| `gouji_216` | 11 | 358 | 2.39 | **24.09** | - | - | **24.09 (16T)** |
+| `baohuang_216` | 18 | 439 | 2.24 | **22.53** | - | - | **22.53 (16T)** |
+| `mahjong_136` | 20 | 534 | 1.27 | 12.31 | 8.31 | **19.76** | **19.76 (HYB)** |
+| `mahjong_sichuan_108` | 22 | 490 | 1.36 | 13.92 | 4.98 | **17.77** | **17.77 (HYB)** |
+| `tractor_108` | 32 | 855 | 1.49 | **15.43** | - | - | **15.43 (16T)** |
+| `texas_holdem_nlh_52` | 95 | 1542 | 0.45 | **3.70** | - | - | **3.70 (16T)** |
+
+- **核显预循环 CFG 展开指令归因说明**：
+  - 在 `doudizhu_54`（`v0.7` `42.28M` -> `v0.9.0` `35.68M`，`-15.6%`；但 `1T` 从 `0.57M` 升至 **`0.80M (+40.4%)`**，`16T` 从 `5.05M` 升至 **`8.20M (+62.4%)`**）与 `dice_cup_clash_36`（`v0.7` `54.41M` -> `v0.9.0` `52.49M`，`-3.5%`；较 `v0.8` 临时宏块峰值 `73.14M` 回落）中，`shader_vm.wgsl` 废除了原先写死在单个 switch 分支内的 `op_t == 2/3` 叫分/加倍复合宏，改为由 `GpuRuleHeader.cfg_ops[128]`（`2.2 KB` Uniform 缓冲区，零私有寄存器膨胀）逐块解释执行约 `25..30` 条真实 RISC 基本块指令（`SetGlobalVar`、`PlayerYield(DiscreteOptions)`、`GuardJump(CmpVars)`、`AluCompute`、`ScaleMoney`、`SetPartitionByVar`、`MoveBox`、`ApplySeatMultipliers`）。在 `Intel(R) Graphics (RPL-S)` 集成显卡上每局增加约 25 次通用 CFG 分发循环属于指令集去宏化的预期物理代价，同时全集 12 款游戏 `BEST` 几何平均仍净增 **`+18.83%`**，严格满足无回退门禁与单一管线 KISS 红线。

@@ -269,27 +269,20 @@ pub struct VmState {
     pub consecutive_passes: u8,
     pub opposite_tried: bool,
 
-    // Auction & Aux0Exchange block runtime state
-    pub auction_high_level: u8,
-    pub auction_winner: i8,
-    pub auction_turns_taken: u8,
-    pub auction_active_mask: u16,
+    // Episode redeal counter & last-action status registers (inspected by RISC GuardJump / KeeperOp)
     pub redeal_count: u8,
-    pub aux0_deposited: u8,
+    pub last_action_op: ActionOp,
+    pub last_action_actor: u8,
+    pub last_action_tier: u8,
+    pub last_action_param: i16,
 
-    // Simultaneous barrier runtime state (options or card rotation)
+    // Simultaneous barrier & priority interrupt window runtime masks
     pub barrier_pending_mask: u16,
-    pub barrier_choices: [i16; MAX_SEATS],
-    pub barrier_expose: [bool; MAX_SEATS],
-    pub rotate_picks: [[(u8, u8); 4]; MAX_SEATS],
-
-    // Priority interrupt window runtime state
     pub interrupt_source_seat: u8,
     pub interrupt_card_type: u8,
     pub interrupt_pending_mask: u16,
     pub interrupt_best_prio: u8,
     pub interrupt_best_action: VmAction,
-    pub drawn_this_turn: bool,
 
     // TrickFollowLoop runtime state
     pub trick_plays_taken: u8,
@@ -299,7 +292,7 @@ pub struct VmState {
     pub trick_chain_len: u8,
     pub trick_card_count: u8,
     pub trick_best_seat: u8,
-    pub trick_best_is_trump: bool,
+    pub trick_best_is_dom: bool,
     pub trick_best_key: i16,
 
     // TargetedRuleLoop bounded 3-frame response stack & turn owner
@@ -361,22 +354,17 @@ impl VmState {
             step_dir: 1,
             consecutive_passes: 0,
             opposite_tried: false,
-            auction_high_level: 0,
-            auction_winner: -1,
-            auction_turns_taken: 0,
-            auction_active_mask: 0,
             redeal_count: 0,
-            aux0_deposited: 0,
+            last_action_op: ActionOp::Pass,
+            last_action_actor: 0,
+            last_action_tier: 0,
+            last_action_param: 0,
             barrier_pending_mask: 0,
-            barrier_choices: [1; MAX_SEATS],
-            barrier_expose: [false; MAX_SEATS],
-            rotate_picks: [[(0, 0); 4]; MAX_SEATS],
             interrupt_source_seat: 0,
             interrupt_card_type: 0,
             interrupt_pending_mask: 0,
             interrupt_best_prio: 0,
             interrupt_best_action: VmAction::empty(ActionOp::Pass, 0),
-            drawn_this_turn: false,
             trick_plays_taken: 0,
             trick_leader: 0,
             trick_lead_group: -1,
@@ -384,7 +372,7 @@ impl VmState {
             trick_chain_len: 1,
             trick_card_count: 1,
             trick_best_seat: 0,
-            trick_best_is_trump: false,
+            trick_best_is_dom: false,
             trick_best_key: -999,
             turn_owner: 0,
             resp_depth: 0,

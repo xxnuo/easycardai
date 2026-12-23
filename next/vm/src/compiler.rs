@@ -90,56 +90,83 @@ impl CompiledRule {
         }
 
         let mut behavior_table = [None; MAX_TYPES];
-        let mut has_cpu_only_block = false;
+        for r in &spec.behavior_rules {
+            if (r.card_id as usize) < MAX_TYPES {
+                behavior_table[r.card_id as usize] = Some(r.behavior);
+            }
+        }
+
+        let mut has_cpu_only_block = !spec.behavior_rules.is_empty();
+        let mut has_vpu_main_kernel = false;
         for blk in &spec.blocks {
             match &blk.kind {
-                BlockKind::TargetedRuleLoop { rules, .. } => {
+                BlockKind::CallSub { .. } | BlockKind::RetSub { .. } => {
                     has_cpu_only_block = true;
-                    for r in rules {
-                        if (r.card_id as usize) < MAX_TYPES {
-                            behavior_table[r.card_id as usize] = Some(r.behavior);
+                }
+                BlockKind::PlayerYield { schedule, domain, .. } => {
+                    if matches!(schedule, YieldSchedule::PriorityInterrupt { .. })
+                        && !matches!(domain, YieldDomain::VpuPartitionClaim { .. })
+                    {
+                        has_cpu_only_block = true;
+                    }
+                    match domain {
+                        YieldDomain::VpuSubsetCompare { .. }
+                        | YieldDomain::VpuPartitionTurn { .. } => {
+                            has_vpu_main_kernel = true;
+                        }
+                        YieldDomain::DiscreteOptions { .. }
+                        | YieldDomain::IntRange { .. }
+                        | YieldDomain::VpuPartitionClaim { .. } => {}
+                        YieldDomain::BoardSite { .. }
+                        | YieldDomain::VpuGroupTrickPlay { .. }
+                        | YieldDomain::VpuTargetedActive { .. }
+                        | YieldDomain::VpuTargetedResponse { .. } => {
+                            has_cpu_only_block = true;
                         }
                     }
                 }
-                BlockKind::TrickFollowLoop { .. }
-                | BlockKind::SecretPartitionAssign { .. }
-                | BlockKind::Aux0Exchange { .. }
-                | BlockKind::CallSub { .. }
-                | BlockKind::RetSub { .. }
-                | BlockKind::PlayerYield { .. } => {
-                    has_cpu_only_block = true;
+                BlockKind::KeeperOp { op, .. } => match op {
+                    KeeperMicroOp::ConfigCardMask { card_ids, .. } if !card_ids.is_empty() => {
+                        has_cpu_only_block = true;
+                    }
+                    KeeperMicroOp::RouteAfterSubsetEmit { opposite_priority_offset: Some(_), .. }
+                    | KeeperMicroOp::AdvanceSubsetPass { opposite_priority_offset: Some(_), .. } => {
+                        has_cpu_only_block = true;
+                    }
+                    KeeperMicroOp::MoveBox { from_site, to_site, .. }
+                        if !matches!(from_site, SiteSel::Any | SiteSel::Top)
+                            || !matches!(to_site, SiteSel::Any | SiteSel::Top) =>
+                    {
+                        has_cpu_only_block = true;
+                    }
+                    KeeperMicroOp::QueryBestPattern { .. }
+                    | KeeperMicroOp::QuerySitePiece { .. }
+                    | KeeperMicroOp::ResetTrickRound { .. }
+                    | KeeperMicroOp::CompleteTrickRound
+                    | KeeperMicroOp::InitPersistentSlots
+                    | KeeperMicroOp::BeginTargetedTurn { .. }
+                    | KeeperMicroOp::AdvanceTargetedOwner => {
+                        has_cpu_only_block = true;
+                    }
+                    _ => {}
+                },
+                BlockKind::RandomOp { op, .. } => {
+                    if matches!(op, RandomMicroOp::PermutePartitions { .. }) {
+                        has_cpu_only_block = true;
+                    }
                 }
-                BlockKind::KeeperOp { op, .. }
-                    if !matches!(
-                        op,
-                        KeeperMicroOp::SetGlobalVar { .. }
-                            | KeeperMicroOp::SetSeatVar { .. }
-                            | KeeperMicroOp::SetVisVar { .. }
-                            | KeeperMicroOp::MoveBox {
-                                from_site: SiteSel::Any,
-                                to_site: SiteSel::Any,
-                                ..
-                            }
-                    ) =>
-                {
-                    has_cpu_only_block = true;
+                BlockKind::GuardJump { cond, .. } => {
+                    if matches!(cond, GuardCond::BoxSiteOccupied { .. }) {
+                        has_cpu_only_block = true;
+                    }
                 }
-                BlockKind::SubsetCompareLoop {
-                    locked_card_ids,
-                    reveal_partition_on_emit_ids,
-                    opposite_priority_offset,
-                    ..
-                } if !locked_card_ids.is_empty()
-                    || !reveal_partition_on_emit_ids.is_empty()
-                    || opposite_priority_offset.is_some() =>
-                {
-                    has_cpu_only_block = true;
-                }
-                _ => {}
+                BlockKind::PlayerSelect { .. } => {}
             }
         }
-        let gpu_compatible =
-            spec.num_seats <= 4 && spec.blocks.len() <= 16 && !has_cpu_only_block;
+        let gpu_compatible = spec.num_seats <= 4
+            && spec.blocks.len() <= 64
+            && has_vpu_main_kernel
+            && !has_cpu_only_block;
 
         let rule_probe = Self::pass2_compute_probe(&spec, total_cards);
         let lowered_ir = Self::pass3_lower_ir_ops(&spec, &block_edges);
@@ -336,6 +363,15 @@ impl CompiledRule {
             Ok(())
         };
 
+        for r in &spec.behavior_rules {
+            if (r.card_id as usize) >= k_types {
+                return Err(format!(
+                    "Pass1 Error: behavior_rules card_id {} >= {}",
+                    r.card_id, k_types
+                ));
+            }
+        }
+
         let mut edges = Vec::with_capacity(spec.blocks.len());
         for blk in &spec.blocks {
             let edge = match &blk.kind {
@@ -389,138 +425,55 @@ impl CompiledRule {
                         resolve_target(else_block, &blk.id)?,
                     )
                 }
-                BlockKind::SequentialTransferCard {
-                    from_seat,
-                    to_seat,
+                BlockKind::KeeperOp { op, next_block } => {
+                    match op {
+                        KeeperMicroOp::FindCardHolder { card_id, .. } => {
+                            if (*card_id as usize) >= k_types {
+                                return Err(format!(
+                                    "Pass1 Error in block '{}': card_id {} >= {}",
+                                    blk.id, card_id, k_types
+                                ));
+                            }
+                        }
+                        KeeperMicroOp::ConfigCardMask { card_ids, .. } => {
+                            for &cid in card_ids {
+                                if (cid as usize) >= k_types {
+                                    return Err(format!(
+                                        "Pass1 Error in block '{}': mask card_id {} >= {}",
+                                        blk.id, cid, k_types
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    (resolve_target(next_block, &blk.id)?, BLOCK_HALT)
+                }
+                BlockKind::RandomOp { op, next_block } => {
+                    if let RandomMicroOp::PermutePartitions { role_groups, .. } = op {
+                        if role_groups.len() != spec.num_seats as usize {
+                            return Err(format!(
+                                "Pass1 Error in block '{}': role_groups len {} != num_seats {}",
+                                blk.id,
+                                role_groups.len(),
+                                spec.num_seats
+                            ));
+                        }
+                    }
+                    (resolve_target(next_block, &blk.id)?, BLOCK_HALT)
+                }
+                BlockKind::PlayerSelect {
+                    mode,
                     set_pivot_to,
                     next_block,
                     ..
                 } => {
-                    check_seat_ref(*from_seat, &blk.id)?;
-                    check_seat_ref(*to_seat, &blk.id)?;
+                    if let PlayerScheduleMode::Single(sr) = *mode {
+                        check_seat_ref(sr, &blk.id)?;
+                    }
                     if let Some(sr) = *set_pivot_to {
                         check_seat_ref(sr, &blk.id)?;
                     }
-                    (resolve_target(next_block, &blk.id)?, BLOCK_HALT)
-                }
-                BlockKind::SimultaneousRotateCards {
-                    count, next_block, ..
-                } => {
-                    if *count == 0 || *count > 4 {
-                        return Err(format!(
-                            "Pass1 Error in block '{}': SimultaneousRotateCards count {} must be in 1..=4",
-                            blk.id, count
-                        ));
-                    }
-                    (resolve_target(next_block, &blk.id)?, BLOCK_HALT)
-                }
-                BlockKind::SequentialAuction {
-                    max_level,
-                    instant_max_if_card_count,
-                    next_block,
-                    ..
-                } => {
-                    if *max_level == 0 {
-                        return Err(format!(
-                            "Pass1 Error in block '{}': max_level must be >= 1",
-                            blk.id
-                        ));
-                    }
-                    if let Some((cid, _)) = *instant_max_if_card_count {
-                        if (cid as usize) >= k_types {
-                            return Err(format!(
-                                "Pass1 Error in block '{}': instant_max card_id {} >= {}",
-                                blk.id, cid, k_types
-                            ));
-                        }
-                    }
-                    (resolve_target(next_block, &blk.id)?, BLOCK_HALT)
-                }
-                BlockKind::SimultaneousOptions {
-                    options,
-                    next_block,
-                } => {
-                    if options.is_empty() {
-                        return Err(format!(
-                            "Pass1 Error in block '{}': options cannot be empty",
-                            blk.id
-                        ));
-                    }
-                    (resolve_target(next_block, &blk.id)?, BLOCK_HALT)
-                }
-                BlockKind::SecretPartitionAssign { mode, next_block } => {
-                    match mode {
-                        SecretAssignMode::ByCardHolders {
-                            pivot_card,
-                            ally_card,
-                            ..
-                        } => {
-                            if (*pivot_card as usize) >= k_types || (*ally_card as usize) >= k_types
-                            {
-                                return Err(format!(
-                                    "Pass1 Error in block '{}': secret card_id out of range 0..{}",
-                                    blk.id, k_types
-                                ));
-                            }
-                        }
-                        SecretAssignMode::ShuffledRoles { role_groups, .. } => {
-                            if role_groups.len() != spec.num_seats as usize {
-                                return Err(format!(
-                                    "Pass1 Error in block '{}': role_groups len {} != num_seats {}",
-                                    blk.id,
-                                    role_groups.len(),
-                                    spec.num_seats
-                                ));
-                            }
-                        }
-                    }
-                    (resolve_target(next_block, &blk.id)?, BLOCK_HALT)
-                }
-                BlockKind::Aux0Exchange {
-                    deposit_count,
-                    next_block,
-                    ..
-                } => {
-                    if *deposit_count == 0 {
-                        return Err(format!(
-                            "Pass1 Error in block '{}': deposit_count must be >= 1",
-                            blk.id
-                        ));
-                    }
-                    (resolve_target(next_block, &blk.id)?, BLOCK_HALT)
-                }
-                BlockKind::SubsetCompareLoop {
-                    locked_card_ids,
-                    reveal_partition_on_emit_ids,
-                    ..
-                } => {
-                    for &cid in locked_card_ids.iter().chain(reveal_partition_on_emit_ids.iter()) {
-                        if (cid as usize) >= k_types {
-                            return Err(format!(
-                                "Pass1 Error in block '{}': card_id {} >= {}",
-                                blk.id, cid, k_types
-                            ));
-                        }
-                    }
-                    (BLOCK_HALT, BLOCK_HALT)
-                }
-                BlockKind::DrawInterruptLoop { .. } | BlockKind::TrickFollowLoop { .. } => {
-                    (BLOCK_HALT, BLOCK_HALT)
-                }
-                BlockKind::TargetedRuleLoop { rules, .. } => {
-                    for r in rules {
-                        if (r.card_id as usize) >= k_types {
-                            return Err(format!(
-                                "Pass1 Error in block '{}': rule card_id {} >= {}",
-                                blk.id, r.card_id, k_types
-                            ));
-                        }
-                    }
-                    (BLOCK_HALT, BLOCK_HALT)
-                }
-                BlockKind::KeeperOp { next_block, .. }
-                | BlockKind::RandomOp { next_block, .. }
-                | BlockKind::PlayerSelect { next_block, .. } => {
                     (resolve_target(next_block, &blk.id)?, BLOCK_HALT)
                 }
                 BlockKind::CallSub {
@@ -541,9 +494,31 @@ impl CompiledRule {
                 }
                 BlockKind::PlayerYield {
                     schedule,
+                    domain,
                     next_block,
-                    ..
                 } => {
+                    if let YieldDomain::DiscreteOptions {
+                        options,
+                        allow_pass,
+                        instant_max_if_card_count,
+                        ..
+                    } = domain
+                    {
+                        if options.is_empty() && !*allow_pass {
+                            return Err(format!(
+                                "Pass1 Error in block '{}': DiscreteOptions cannot be empty without allow_pass",
+                                blk.id
+                            ));
+                        }
+                        if let Some((cid, _)) = *instant_max_if_card_count {
+                            if (cid as usize) >= k_types {
+                                return Err(format!(
+                                    "Pass1 Error in block '{}': instant_max card_id {} >= {}",
+                                    blk.id, cid, k_types
+                                ));
+                            }
+                        }
+                    }
                     let e0 = resolve_target(next_block, &blk.id)?;
                     let e1 = match schedule {
                         YieldSchedule::Single(sr) => {
@@ -569,12 +544,7 @@ impl CompiledRule {
             edges.push(edge);
         }
 
-        let is_readonly_zero_step = |k: &BlockKind| {
-            matches!(
-                k,
-                BlockKind::GuardJump { .. } | BlockKind::SecretPartitionAssign { .. }
-            )
-        };
+        let is_readonly_zero_step = |k: &BlockKind| matches!(k, BlockKind::GuardJump { .. });
         for start_pc in 0..spec.blocks.len() {
             if is_readonly_zero_step(&spec.blocks[start_pc].kind) {
                 let mut stack = vec![(start_pc as u8, 0u128)];
@@ -724,11 +694,13 @@ impl CompiledRule {
         p[11] = if spec.money.cap_win_by_own_money { 1.0 } else { 0.0 };
         for blk in &spec.blocks {
             match &blk.kind {
-                BlockKind::SequentialAuction { .. } => p[12] = 1.0,
-                BlockKind::SequentialTransferCard { .. }
-                | BlockKind::SimultaneousRotateCards { .. } => p[13] = 1.0,
-                BlockKind::SubsetCompareLoop { .. } => p[14] = 1.0,
-                BlockKind::DrawInterruptLoop { .. } => p[15] = 1.0,
+                BlockKind::PlayerYield { domain, .. } => match domain {
+                    YieldDomain::DiscreteOptions { .. } | YieldDomain::IntRange { .. } => p[12] = 1.0,
+                    YieldDomain::VpuSubsetCompare { .. } | YieldDomain::VpuGroupTrickPlay { .. } => p[14] = 1.0,
+                    YieldDomain::VpuPartitionTurn { .. } | YieldDomain::VpuPartitionClaim { .. } => p[15] = 1.0,
+                    _ => {}
+                },
+                BlockKind::PlayerSelect { .. } => p[13] = 1.0,
                 _ => {}
             }
         }
@@ -764,73 +736,6 @@ impl CompiledRule {
                     cond: format!("{:?}", cond),
                     then_pc: e0,
                     else_pc: e1,
-                }),
-                BlockKind::SequentialTransferCard { filter, .. } => {
-                    ops.push(IrOp::ZoneTransferStep {
-                        mode: format!("Sequential({:?})", filter),
-                        next_pc: e0,
-                    })
-                }
-                BlockKind::SimultaneousRotateCards {
-                    count,
-                    same_group,
-                    offset,
-                    ..
-                } => ops.push(IrOp::ZoneTransferStep {
-                    mode: format!("Rotate(k={}, same_grp={}, off={})", count, same_group, offset),
-                    next_pc: e0,
-                }),
-                BlockKind::SequentialAuction { max_level, .. } => {
-                    ops.push(IrOp::TurnOptionBarrier {
-                        mode: format!("SequentialAuction(1..={})", max_level),
-                        next_pc: e0,
-                    })
-                }
-                BlockKind::SimultaneousOptions { options, .. } => {
-                    ops.push(IrOp::TurnOptionBarrier {
-                        mode: format!("SimultaneousOptions(n={})", options.len()),
-                        next_pc: e0,
-                    })
-                }
-                BlockKind::SecretPartitionAssign { mode, .. } => {
-                    ops.push(IrOp::TurnOptionBarrier {
-                        mode: format!("SecretPartitionAssign({:?})", mode),
-                        next_pc: e0,
-                    })
-                }
-                BlockKind::Aux0Exchange { deposit_count, .. } => {
-                    ops.push(IrOp::ZoneTransferStep {
-                        mode: format!("Aux0Exchange(deposit={})", deposit_count),
-                        next_pc: e0,
-                    })
-                }
-                BlockKind::SubsetCompareLoop { allow_pass, .. } => {
-                    ops.push(IrOp::SubsetLoopKernel {
-                        allow_pass: *allow_pass,
-                        patterns: spec.subset_patterns.len(),
-                    })
-                }
-                BlockKind::DrawInterruptLoop {
-                    max_completions, ..
-                } => ops.push(IrOp::InterruptLoopKernel {
-                    max_completions: *max_completions,
-                    partitions: spec.partition_patterns.len(),
-                }),
-                BlockKind::TrickFollowLoop {
-                    trump_group,
-                    non_pivot_target_score,
-                    ..
-                } => ops.push(IrOp::TrickFollowKernel {
-                    trump_group: *trump_group,
-                    target_score: *non_pivot_target_score,
-                }),
-                BlockKind::TargetedRuleLoop {
-                    turn_draw_count,
-                    rules,
-                    ..
-                } => ops.push(IrOp::TargetedRuleKernel {
-                    rules: rules.len(),
-                    turn_draw: *turn_draw_count,
                 }),
                 BlockKind::KeeperOp { op, .. } => ops.push(IrOp::KeeperMicroStep {
                     op: format!("{:?}", op),
@@ -878,95 +783,52 @@ impl CompiledRule {
                     aux1,
                     source_tail_reserve,
                 } => format!(
-                    "Zone.Deal(each={}, aux0={}, aux1={}, tail_res={})",
+                    "Zone.Deal(per_seat={}, aux0={}, aux1={}, tail_reserve={})",
                     per_seat, aux0, aux1, source_tail_reserve
                 ),
-                IrOp::BlockLabel { pc, id } => format!("Block[{} @{}]:", pc, id),
+                IrOp::BlockLabel { pc, id } => format!("@B{}_{}:", pc, id),
                 IrOp::BranchCond {
                     cond,
                     then_pc,
                     else_pc,
-                } => format!("  br {} ? ->@{} : ->@{}", cond, then_pc, else_pc),
-                IrOp::ZoneTransferStep { mode, next_pc } => {
-                    format!("  zone.transfer {} ->@{}", mode, next_pc)
-                }
-                IrOp::TurnOptionBarrier { mode, next_pc } => {
-                    format!("  turn.option {} ->@{}", mode, next_pc)
-                }
-                IrOp::SubsetLoopKernel {
-                    allow_pass,
-                    patterns,
-                } => format!(
-                    "  loop.subset_compare(allow_pass={}, patterns={})",
-                    allow_pass, patterns
-                ),
-                IrOp::InterruptLoopKernel {
-                    max_completions,
-                    partitions,
-                } => format!(
-                    "  loop.draw_interrupt(max_done={}, partitions={})",
-                    max_completions, partitions
-                ),
-                IrOp::TrickFollowKernel {
-                    trump_group,
-                    target_score,
-                } => format!(
-                    "  loop.trick_follow(trump_grp={}, target_score={})",
-                    trump_group, target_score
-                ),
-                IrOp::TargetedRuleKernel { rules, turn_draw } => format!(
-                    "  loop.targeted_rules(rules={}, turn_draw={})",
-                    rules, turn_draw
-                ),
+                } => format!("  Guard.Branch({}) ? B{} : B{}", cond, then_pc, else_pc),
                 IrOp::KeeperMicroStep { op, next_pc } => {
-                    format!("  keeper.op {} ->@{}", op, next_pc)
+                    format!("  Keeper.Op({}) -> B{}", op, next_pc)
                 }
                 IrOp::RandomMicroStep { op, next_pc } => {
-                    format!("  random.op {} ->@{}", op, next_pc)
+                    format!("  Random.Op({}) -> B{}", op, next_pc)
                 }
                 IrOp::PlayerSelectStep { mode, next_pc } => {
-                    format!("  player.select {} ->@{}", mode, next_pc)
+                    format!("  Player.Select({}) -> B{}", mode, next_pc)
                 }
                 IrOp::CallSubStep {
                     target_pc,
                     return_pc,
-                } => format!("  frame.call ->@{} (ret ->@{})", target_pc, return_pc),
-                IrOp::RetSubStep { fallback_pc } => {
-                    format!("  frame.ret (fallback ->@{})", fallback_pc)
-                }
+                } => format!("  Frame.Call(B{}, ret=B{})", target_pc, return_pc),
+                IrOp::RetSubStep { fallback_pc } => format!("  Frame.Ret(fb=B{})", fallback_pc),
                 IrOp::PlayerYieldStep {
                     schedule,
                     domain,
                     next_pc,
-                } => format!("  player.yield [{} | {}] ->@{}", schedule, domain, next_pc),
+                } => format!("  Player.Yield({}, {}) -> B{}", schedule, domain, next_pc),
             })
             .collect();
 
-        let money_mode_summary = format!(
-            "init={} | ante={}({}) | {} | {} | cap={}",
-            self.spec.money.initial_balance,
-            self.spec.money.ante,
-            if self.spec.money.ante_to_pot {
-                "pot"
-            } else {
-                "fee"
-            },
-            if self.spec.money.allow_negative {
-                "unbounded_signed"
-            } else {
-                "non_negative_solvency"
-            },
-            if self.spec.money.cap_win_by_own_money {
-                "own_stake_capped"
-            } else {
-                "uncapped_gain"
-            },
-            self.spec
-                .money
-                .max_payout
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "inf".into())
-        );
+        let money_mode_summary = if self.spec.money.allow_negative {
+            format!(
+                "Zero-Sum Score Mode (mult_cap={}x)",
+                self.spec.money.mult_cap
+            )
+        } else {
+            format!(
+                "Bounded Ledger Mode (init={}, ante={}, cap_own={}, max_payout={:?}, mult_cap={}x)",
+                self.spec.money.initial_balance,
+                self.spec.money.ante,
+                self.spec.money.cap_win_by_own_money,
+                self.spec.money.max_payout,
+                self.spec.money.mult_cap
+            )
+        };
 
         RuleCompileReport {
             title: self.spec.title.clone(),

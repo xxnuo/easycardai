@@ -3,8 +3,8 @@
 use crate::compiler::CompiledRule;
 use crate::ir::*;
 use crate::machine::{
-    enter_block_public, move_cards_by_type_public, move_inst_direct_public, refresh_dynamic_attrs,
-    resolve_seat_ref_public,
+    deal_and_reset_zones_public, enter_block_public, move_cards_by_type_public,
+    move_inst_direct_public, refresh_dynamic_attrs, resolve_seat_ref_public,
 };
 use crate::machine_trick::state_rng;
 use crate::state::*;
@@ -316,8 +316,45 @@ pub fn exec_keeper_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicroOp)
 
 pub fn exec_random_op(rule: &CompiledRule, st: &mut VmState, op: &RandomMicroOp) {
     let mut rng = state_rng(st, 0x24A1_D04E_5EE7_7711);
-    match *op {
-        RandomMicroOp::ShuffleBox { target_box } => {
+    match op {
+        RandomMicroOp::RedealEpisode => {
+            st.redeal_count = st.redeal_count.saturating_add(1);
+            let mut rrng = crate::simd_ops::FastRng::from_seed(
+                (st.step_count as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ ((st.redeal_count as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+            );
+            for &(reg, val) in &rule.spec.setup.init_regs {
+                if (reg as usize) < MAX_REGS {
+                    st.regs[reg as usize] = val;
+                }
+            }
+            deal_and_reset_zones_public(rule, st, &mut rrng);
+        }
+        RandomMicroOp::PermutePartitions {
+            role_groups,
+            pivot_public,
+        } => {
+            let n = st.num_seats as usize;
+            let pub_all = st.public_mask_all();
+            let mut perm: [usize; MAX_SEATS] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+            for i in (1..n).rev() {
+                let j = rng.next_bounded(i + 1);
+                perm.swap(i, j);
+            }
+            let pivot = perm[0] as u8;
+            st.pivot_seat = pivot;
+            st.current_seat = pivot;
+            st.turn_owner = pivot;
+            for (role_idx, &seat_usize) in perm[..n].iter().enumerate() {
+                st.partition_group[seat_usize] = role_groups.get(role_idx).copied().unwrap_or(0);
+                st.partition_known_mask[seat_usize] = if role_idx == 0 && *pivot_public {
+                    pub_all
+                } else {
+                    1u16 << seat_usize
+                };
+            }
+        }
+        &RandomMicroOp::ShuffleBox { target_box } => {
             let (z, _) = resolve_box_addr(rule, st, target_box, None);
             let mut idxs = [0usize; MAX_CARDS];
             let mut len = 0usize;
@@ -332,7 +369,7 @@ pub fn exec_random_op(rule: &CompiledRule, st: &mut VmState, op: &RandomMicroOp)
                 st.instances.swap(idxs[i], idxs[j]);
             }
         }
-        RandomMicroOp::RollVar {
+        &RandomMicroOp::RollVar {
             seat,
             reg,
             min_val,
@@ -551,8 +588,8 @@ pub fn step_player_select(
     set_pivot_to: Option<SeatRef>,
     record_to_seat_mask_var: Option<u8>,
     next_pc: u8,
-    ev_cards: &mut Vec<(u8, u8)>,
-) -> String {
+    mut ev_cards: Option<&mut Vec<(u8, u8)>>,
+) {
     let actor = action.actor;
     let (src_z, src_owner) = resolve_box_addr(rule, st, from_box, Some(actor));
     let (dst_z, dst_owner) = resolve_box_addr(rule, st, to_box, Some(actor));
@@ -566,7 +603,9 @@ pub fn step_player_select(
         }
         last_tid = Some(tid);
         move_cards_by_type_public(st, src_z, dst_z, tid, cnt, kmask);
-        ev_cards.push((tid, cnt));
+        if let Some(ev) = ev_cards.as_deref_mut() {
+            ev.push((tid, cnt));
+        }
         if record_to_seat_mask_var.is_some() {
             st.seat_masks[actor as usize] |= 1u128 << tid;
         }
@@ -590,11 +629,9 @@ pub fn step_player_select(
     match mode {
         PlayerScheduleMode::Single(_) => {
             enter_block_public(rule, st, next_pc);
-            format!("Seat {} selected {} items", actor, action.total_cards)
         }
         PlayerScheduleMode::SimultaneousAll => {
             st.barrier_pending_mask &= !(1u16 << actor);
-            format!("Seat {} committed {} items to box", actor, action.total_cards)
         }
     }
 }

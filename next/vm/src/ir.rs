@@ -59,6 +59,9 @@ pub struct RuleSpec {
     /// Citizen 4b: Multiset exact-partition predicates.
     #[serde(default)]
     pub partition_patterns: Vec<PartitionPatternSpec>,
+    /// Citizen 4c: Optional declarative per-item interaction behavior ROM table.
+    #[serde(default)]
+    pub behavior_rules: Vec<CardBehaviorRule>,
     /// Citizen 2: Initial `Zone` distribution & visibility configuration.
     pub setup: SetupSpec,
     /// Citizen 5: Labeled Basic-Block Control-Flow Graph (`blocks[0]` is the entry block).
@@ -386,6 +389,21 @@ pub enum VarOperand {
     NumSeats,
     SeatIndex(SeatRef),
     FrameDepth,
+    RedealCount,
+    FinishCount,
+    UnfinishedCount,
+    LastActionOpCode,
+    LastActionActor,
+    LastActionTier,
+    LastActionParam,
+    PartitionGroupOf(SeatRef),
+    PartitionGroupFinished(SeatRef),
+    EmitCount(SeatRef),
+    NonPivotEmitSum,
+    TrickPlaysTaken,
+    RespDepth,
+    InterruptPendingCount,
+    IsTerminalState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,48 +447,21 @@ pub enum SiteSel {
     FromVar(u8),
 }
 
-/// Filter selecting legal cards from a seat's private `Zone` in `SequentialTransferCard`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CardSelectFilter {
-    HighestEffRankNonWild,
-    BaseRankAtMost(i16),
-    AnyCount { count: u8, same_group: bool },
-}
-
-/// FOSG visibility rule applied when transferring cards between `Zone`s.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum VisibilityMode {
-    PublicAll,
-    SharedPair,
-    TargetOnly,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OptionChoiceSpec {
-    pub scale_factor: i32,
+pub struct DiscreteOptionSpec {
+    pub param: i32,
+    #[serde(default)]
+    pub tier_tag: u8,
     #[serde(default)]
     pub min_money: i64,
     #[serde(default)]
-    pub expose_private_zone: bool,
+    pub min_var_gt: Option<VarOperand>,
 }
 
+/// Zero-sum / bilateral matrix settlement descriptor executed by `KeeperMicroOp::SettleMatrix`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LoopTerminationSpec {
-    FirstReachesThreshold {
-        non_pivot_threshold_reg: Option<u8>,
-    },
-    PartitionGroupAllFinished,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ScaleTriggerSpec {
-    PivotWonAndOthersZeroEmits { factor: i32 },
-    NonPivotWonAndPivotAtMostOneEmit { factor: i32 },
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub enum LoopTransferSpec {
+pub enum MatrixSettleSpec {
     PivotAsymmetricZeroSum {
         unit_stake: i64,
     },
@@ -482,28 +473,32 @@ pub enum LoopTransferSpec {
     CapturedScoreDiff {
         stake_per_point: i64,
     },
-}
-
-/// Secret partition assignment mode for `BlockKind::SecretPartitionAssign`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum SecretAssignMode {
-    ByCardHolders {
-        pivot_card: u8,
-        ally_card: u8,
+    ReadyPartitions {
+        stake: i64,
+    },
+    PartitionWin {
+        is_self: bool,
+        stake: i64,
+    },
+    InstantAllUnfinished {
+        stake: i64,
+    },
+    DirectInterruptEdge {
+        stake: i64,
+    },
+    CapturedTrickScores {
         #[serde(default = "default_i32_two")]
-        solo_stake_scale: i32,
-    },
-    ShuffledRoles {
-        pivot_public: bool,
-        role_groups: Vec<u8>,
-        #[serde(default)]
-        pivot_init_seat_regs: Vec<(u8, i32)>,
-        #[serde(default)]
-        other_init_seat_regs: Vec<(u8, i32)>,
+        aux0_mult_single: i32,
+        #[serde(default = "default_i32_four")]
+        aux0_mult_pair: i32,
+        non_pivot_target_score: i32,
+        #[serde(default = "default_score_step")]
+        score_step: i32,
+        unit_stake: i64,
     },
 }
 
-/// Pure declarative card behavior opcode for `BlockKind::TargetedRuleLoop`.
+/// Pure declarative item behavior opcode in `RuleSpec::behavior_rules`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CardBehaviorKind {
     LimitedStrike {
@@ -577,7 +572,7 @@ pub struct CardBehaviorRule {
     pub behavior: CardBehaviorKind,
 }
 
-/// Citizen 5 (`Block`): Labeled Basic-Block node in the VM control-flow graph.
+/// Citizen 5 (`Block`): Labeled Basic-Block node in the pure 7-instruction RISC/VPU CFG.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockSpec {
@@ -587,7 +582,7 @@ pub struct BlockSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BlockKind {
-    /// Zero-step conditional branch over `Zone` / `reg` predicates.
+    /// 1. Zero-step conditional branch over `Box` / `Var` / `Money` predicates.
     GuardJump {
         cond: GuardCond,
         #[serde(default)]
@@ -596,140 +591,19 @@ pub enum BlockKind {
         else_block: String,
     },
 
-    /// Single-actor `Zone` card selection & transfer (`SeatPrivate[from] -> SeatPrivate[to]`).
-    SequentialTransferCard {
-        from_seat: SeatRef,
-        to_seat: SeatRef,
-        filter: CardSelectFilter,
-        visibility: VisibilityMode,
-        #[serde(default)]
-        set_pivot_to: Option<SeatRef>,
-        next_block: String,
-    },
-
-    /// Simultaneous multi-seat blind `k`-card rotation (`SeatPrivate[s] -> SeatPrivate[(s + offset) % N]`).
-    SimultaneousRotateCards {
-        count: u8,
-        #[serde(default)]
-        same_group: bool,
-        #[serde(default = "default_one_u8")]
-        offset: u8,
-        next_block: String,
-    },
-
-    /// Sequential competitive threshold auction assigning `PivotSeat` & transferring `Aux[0]`.
-    SequentialAuction {
-        max_level: u8,
-        #[serde(default = "default_i32_one")]
-        overbid_scale: i32,
-        #[serde(default)]
-        overbid_inc_reg: Option<(u8, i32)>,
-        #[serde(default = "default_true")]
-        expose_aux0_public: bool,
-        #[serde(default)]
-        redeal_on_all_pass_max: u8,
-        #[serde(default)]
-        expose_private_scale: Option<i32>,
-        #[serde(default)]
-        instant_max_if_card_count: Option<(u8, u8)>,
-        next_block: String,
-    },
-
-    /// Simultaneous discrete option barrier gated by `Money.require(min_money)`.
-    SimultaneousOptions {
-        options: Vec<OptionChoiceSpec>,
-        next_block: String,
-    },
-
-    /// Zero-step secret/partial-information partition & per-seat register assignment.
-    SecretPartitionAssign {
-        mode: SecretAssignMode,
-        next_block: String,
-    },
-
-    /// Transfers `Aux[0]` to `PivotSeat` and runs `deposit_count` sequential 1-card deposits back into `Aux[0]`.
-    Aux0Exchange {
-        deposit_count: u8,
-        #[serde(default)]
-        set_group_reg_from_last: Option<u8>,
-        next_block: String,
-    },
-
-    /// Sequential subset-comparison & staging-clear loop terminating via `Money.transfer_matrix`.
-    SubsetCompareLoop {
-        allow_pass: bool,
-        #[serde(default)]
-        scale_min_tier: Option<u8>,
-        #[serde(default)]
-        collect_staging_score: bool,
-        #[serde(default)]
-        scale_triggers: Vec<ScaleTriggerSpec>,
-        #[serde(default)]
-        locked_card_ids: Vec<u8>,
-        #[serde(default)]
-        reveal_partition_on_emit_ids: Vec<u8>,
-        #[serde(default)]
-        opposite_priority_offset: Option<u8>,
-        termination: LoopTerminationSpec,
-        transfer: LoopTransferSpec,
-    },
-
-    /// Sequential `Source` draw + `PriorityInterrupt` claim/partition loop terminating via `Money.transfer_matrix`.
-    DrawInterruptLoop {
-        chain_groups_mask: u16,
-        chain_next_seat_only: bool,
-        allow_triplet_claim: bool,
-        allow_quad_claim: bool,
-        self_partition_stake: i64,
-        claim_partition_stake: i64,
-        #[serde(default)]
-        quad_instant_stake: i64,
-        #[serde(default = "default_one_u8")]
-        max_completions: u8,
-        #[serde(default)]
-        source_empty_ready_stake: i64,
-    },
-
-    /// Fixed-round trick-following & `eff_group` dominance loop with final `Aux[0]` score multiplier.
-    TrickFollowLoop {
-        trump_group: i16,
-        #[serde(default = "default_i32_two")]
-        aux0_mult_single: i32,
-        #[serde(default = "default_i32_four")]
-        aux0_mult_pair: i32,
-        non_pivot_target_score: i32,
-        #[serde(default = "default_score_step")]
-        score_step: i32,
-        unit_stake: i64,
-    },
-
-    /// Declarative table-driven targeted action, persistent-slot, 2-level response & flip-check loop.
-    TargetedRuleLoop {
-        #[serde(default = "default_two_u8")]
-        turn_draw_count: u8,
-        #[serde(default = "default_one_u8")]
-        dying_rescue_tag: u8,
-        #[serde(default)]
-        bounty_draw_on_group1_elim: u8,
-        #[serde(default)]
-        wipe_pivot_on_group0_elim: bool,
-        unit_stake: i64,
-        rules: Vec<CardBehaviorRule>,
-    },
-
-    /// Universal zero-yield `keeper` automatic transition (box move/ring-swap, variable arithmetic, permission flip).
+    /// 2. Zero-yield `keeper` automatic transition (ALU, box DMA, permission flip, turn step, matrix settlement).
     KeeperOp {
         op: KeeperMicroOp,
         next_block: String,
     },
 
-    /// Universal zero-yield `random` Nature transition (box shuffle or uniform bounded roll into a permissioned variable).
+    /// 3. Zero-yield `random` Nature transition (box shuffle, uniform roll, partition permutation, episode redeal).
     RandomOp {
         op: RandomMicroOp,
         next_block: String,
     },
 
-    /// Universal `player` decision step (`Single` or `SimultaneousAll` barrier) selecting items via `ItemSelector` into a target `Box`.
+    /// 4. `player` subset selection step (`Single` or `SimultaneousAll` barrier) moving selected items into `to_box`.
     PlayerSelect {
         mode: PlayerScheduleMode,
         from_box: BoxAddr,
@@ -746,7 +620,7 @@ pub enum BlockKind {
         next_block: String,
     },
 
-    /// Pushes `(return_block, current_seat, restore_actor)` onto 4-frame `FrameStack` and jumps to `target_block`.
+    /// 5. Pushes `(return_block, current_seat, restore_actor)` onto 4-frame `FrameStack` and jumps to `target_block`.
     CallSub {
         target_block: String,
         return_block: String,
@@ -754,13 +628,13 @@ pub enum BlockKind {
         restore_actor: bool,
     },
 
-    /// Pops top frame from `FrameStack` and resumes at `return_pc` (or `fallback_block` / `HALT` if depth == 0).
+    /// 6. Pops top frame from `FrameStack` and resumes at `return_pc` (or `fallback_block` / `HALT` if depth == 0).
     RetSub {
         #[serde(default)]
         fallback_block: String,
     },
 
-    /// Multi-domain `player` input (`IntRange` or `BoardSite`) with `Single`, `SimultaneousAll`, or `PriorityInterrupt` scheduling.
+    /// 7. Multi-domain `player` input (`IntRange`, `DiscreteOptions`, `BoardSite`, or VPU vector domains) with `Single`, `SimultaneousAll`, or `PriorityInterrupt`.
     PlayerYield {
         schedule: YieldSchedule,
         domain: YieldDomain,
@@ -820,7 +694,7 @@ pub enum PlayerScheduleMode {
     SimultaneousAll,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeeperMicroOp {
     SetGlobalVar {
         reg: u8,
@@ -908,6 +782,97 @@ pub enum KeeperMicroOp {
         #[serde(default)]
         winning_group_var: Option<VarOperand>,
     },
+    FindCardHolder {
+        card_id: u8,
+        out_var: VarDest,
+    },
+    SetPartition {
+        target: SeatTarget,
+        group: VarOperand,
+        #[serde(default)]
+        vis: BoxVisSpec,
+        #[serde(default)]
+        set_pivot: bool,
+    },
+    SetPartitionByVar {
+        seat_var: VarOperand,
+        group: VarOperand,
+        #[serde(default)]
+        vis: BoxVisSpec,
+        #[serde(default)]
+        set_pivot: bool,
+    },
+    ExposeBox {
+        target_box: BoxAddr,
+        #[serde(default)]
+        vis: BoxVisSpec,
+    },
+    ScaleMoney {
+        #[serde(default)]
+        target_seat: Option<SeatRef>,
+        factor: VarOperand,
+        #[serde(default)]
+        is_floor: bool,
+    },
+    ApplySeatMultipliers {
+        factor_seat_reg: u8,
+        #[serde(default)]
+        expose_flag_seat_reg: Option<u8>,
+    },
+    ConfigCardMask {
+        #[serde(default)]
+        is_reveal_on_emit: bool,
+        card_ids: Vec<u8>,
+    },
+    ResetSubsetRound {
+        #[serde(default)]
+        set_actor_to_pivot: bool,
+    },
+    RouteAfterSubsetEmit {
+        #[serde(default)]
+        non_pivot_threshold_reg: Option<u8>,
+        #[serde(default)]
+        opposite_priority_offset: Option<u8>,
+        #[serde(default)]
+        collect_staging_score: bool,
+    },
+    AdvanceSubsetPass {
+        #[serde(default)]
+        collect_staging_score: bool,
+        #[serde(default)]
+        opposite_priority_offset: Option<u8>,
+    },
+    SettleMatrix {
+        rule: MatrixSettleSpec,
+    },
+    AdvanceNextUnfinished {
+        #[serde(default)]
+        from_interrupt_source: bool,
+    },
+    PreparePartitionClaimInterrupt {
+        chain_groups_mask: u16,
+        chain_next_seat_only: bool,
+        allow_triplet_claim: bool,
+        allow_quad_claim: bool,
+    },
+    ResetTrickRound {
+        #[serde(default = "default_true")]
+        set_leader_to_pivot: bool,
+    },
+    CompleteTrickRound,
+    InitPersistentSlots,
+    BeginTargetedTurn {
+        #[serde(default = "default_two_u8")]
+        turn_draw_count: u8,
+        #[serde(default = "default_one_u8")]
+        dying_rescue_tag: u8,
+        #[serde(default)]
+        bounty_draw_on_group1_elim: u8,
+        #[serde(default)]
+        wipe_pivot_on_group0_elim: bool,
+        unit_stake: i64,
+    },
+    AdvanceTargetedOwner,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -936,7 +901,7 @@ pub enum SiteFilter {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum YieldDomain {
     IntRange {
         min_val: VarOperand,
@@ -946,6 +911,16 @@ pub enum YieldDomain {
         #[serde(default)]
         allow_pass: bool,
         out_var: VarDest,
+    },
+    DiscreteOptions {
+        options: Vec<DiscreteOptionSpec>,
+        #[serde(default)]
+        allow_pass: bool,
+        #[serde(default)]
+        instant_max_if_card_count: Option<(u8, u8)>,
+        out_var: VarDest,
+        #[serde(default)]
+        out_tier_var: Option<VarDest>,
     },
     BoardSite {
         target_box: BoxAddr,
@@ -960,9 +935,48 @@ pub enum YieldDomain {
         #[serde(default)]
         vis: BoxVisSpec,
     },
+    VpuSubsetCompare {
+        #[serde(default = "default_true")]
+        allow_pass: bool,
+        #[serde(default)]
+        collect_staging_score: bool,
+    },
+    VpuPartitionTurn {
+        #[serde(default = "default_true")]
+        allow_quad_claim: bool,
+    },
+    VpuPartitionClaim {
+        chain_groups_mask: u16,
+        chain_next_seat_only: bool,
+        allow_triplet_claim: bool,
+        allow_quad_claim: bool,
+    },
+    VpuGroupTrickPlay {
+        dominant_group: i16,
+    },
+    VpuTargetedActive {
+        #[serde(default = "default_one_u8")]
+        dying_rescue_tag: u8,
+        #[serde(default)]
+        bounty_draw_on_group1_elim: u8,
+        #[serde(default)]
+        wipe_pivot_on_group0_elim: bool,
+        unit_stake: i64,
+    },
+    VpuTargetedResponse {
+        #[serde(default = "default_two_u8")]
+        turn_draw_count: u8,
+        #[serde(default = "default_one_u8")]
+        dying_rescue_tag: u8,
+        #[serde(default)]
+        bounty_draw_on_group1_elim: u8,
+        #[serde(default)]
+        wipe_pivot_on_group0_elim: bool,
+        unit_stake: i64,
+    },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RandomMicroOp {
     ShuffleBox {
         target_box: BoxAddr,
@@ -975,6 +989,12 @@ pub enum RandomMicroOp {
         max_val: i32,
         #[serde(default)]
         vis: BoxVisSpec,
+    },
+    RedealEpisode,
+    PermutePartitions {
+        role_groups: Vec<u8>,
+        #[serde(default = "default_true")]
+        pivot_public: bool,
     },
 }
 
@@ -1022,30 +1042,6 @@ pub enum IrOp {
         cond: String,
         then_pc: u8,
         else_pc: u8,
-    },
-    ZoneTransferStep {
-        mode: String,
-        next_pc: u8,
-    },
-    TurnOptionBarrier {
-        mode: String,
-        next_pc: u8,
-    },
-    SubsetLoopKernel {
-        allow_pass: bool,
-        patterns: usize,
-    },
-    InterruptLoopKernel {
-        max_completions: u8,
-        partitions: usize,
-    },
-    TrickFollowKernel {
-        trump_group: i16,
-        target_score: i32,
-    },
-    TargetedRuleKernel {
-        rules: usize,
-        turn_draw: u8,
     },
     KeeperMicroStep {
         op: String,

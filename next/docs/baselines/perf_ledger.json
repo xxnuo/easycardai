@@ -213,6 +213,35 @@
           "BEST": 11.62
         }
       }
+    },
+    "v0.9_pure_7block_risc_vm": {
+      "binary_bytes": 16861928,
+      "check_ts_total_ms": 177.02,
+      "check_ts_per_game_ms": 12.64,
+      "kernel_leak_hits": 0,
+      "release_tests_passed": 22,
+      "pure_risc_block_kinds": 7,
+      "gpu_cfg_max_blocks": 64,
+      "geomean_vs_v07_1t_pct": 16.14,
+      "geomean_vs_v07_16t_pct": 68.83,
+      "geomean_vs_v07_best_pct": 18.83,
+      "geomean_vs_v08_1t_pct": 14.39,
+      "games": {
+        "asymmetric_blind_swap_54": { "1T": 0.74, "16T": 7.68, "GPU": 28.72, "HYB": 41.96, "BEST": 41.96, "BEST_BACKEND": "HYB", "blocks": 48, "ir_tokens": 774 },
+        "baohuang_216": { "1T": 2.24, "16T": 22.53, "BEST": 22.53, "BEST_BACKEND": "16T", "blocks": 18, "ir_tokens": 439 },
+        "board_graph_tactics_16": { "1T": 4.62, "16T": 37.87, "BEST": 37.87, "BEST_BACKEND": "16T", "blocks": 19, "ir_tokens": 285 },
+        "dice_cup_clash_36": { "1T": 1.85, "16T": 18.69, "GPU": 48.38, "HYB": 52.49, "BEST": 52.49, "BEST_BACKEND": "HYB", "blocks": 44, "ir_tokens": 617 },
+        "doudizhu_2p_46": { "1T": 0.6, "16T": 6.0, "GPU": 30.12, "HYB": 35.14, "BEST": 35.14, "BEST_BACKEND": "HYB", "blocks": 40, "ir_tokens": 720 },
+        "doudizhu_54": { "1T": 0.8, "16T": 8.2, "GPU": 33.55, "HYB": 35.68, "BEST": 35.68, "BEST_BACKEND": "HYB", "blocks": 41, "ir_tokens": 753 },
+        "gouji_216": { "1T": 2.39, "16T": 24.09, "BEST": 24.09, "BEST_BACKEND": "16T", "blocks": 11, "ir_tokens": 358 },
+        "guandan_108": { "1T": 0.7, "16T": 7.35, "GPU": 21.48, "HYB": 27.76, "BEST": 27.76, "BEST_BACKEND": "HYB", "blocks": 12, "ir_tokens": 795 },
+        "mahjong_136": { "1T": 1.27, "16T": 12.31, "GPU": 8.31, "HYB": 19.76, "BEST": 19.76, "BEST_BACKEND": "HYB", "blocks": 20, "ir_tokens": 534 },
+        "mahjong_sichuan_108": { "1T": 1.36, "16T": 13.92, "GPU": 4.98, "HYB": 17.77, "BEST": 17.77, "BEST_BACKEND": "HYB", "blocks": 22, "ir_tokens": 490 },
+        "sanguosha_poker_108": { "1T": 3.12, "16T": 32.06, "BEST": 32.06, "BEST_BACKEND": "16T", "blocks": 16, "ir_tokens": 1220 },
+        "spatial_grid_line_36": { "1T": 0.26, "16T": 2.74, "GPU": 22.4, "HYB": 30.16, "BEST": 30.16, "BEST_BACKEND": "HYB", "blocks": 12, "ir_tokens": 556 },
+        "texas_holdem_nlh_52": { "1T": 0.45, "16T": 3.7, "BEST": 3.7, "BEST_BACKEND": "16T", "blocks": 95, "ir_tokens": 1542 },
+        "tractor_108": { "1T": 1.49, "16T": 15.43, "BEST": 15.43, "BEST_BACKEND": "16T", "blocks": 32, "ir_tokens": 855 }
+      }
     }
   },
   "kompiler_9950x_avx512_rtx5060_v0.6_d6d8a1c": {
@@ -285,5 +314,28 @@
         "best_backend": "GPU #0: Intel(R) Graphics (RPL-S) (Vulkan)"
       }
     }
+  },
+  "v0_9_0_verification": {
+    "binary_bytes": 16861928,
+    "check_ts_total_ms": 177.02,
+    "check_ts_per_game_ms": 12.64,
+    "release_tests_passed": 22,
+    "kernel_leak_hits": 0,
+    "total_games": 14,
+    "pure_risc_block_kinds": [
+      "GuardJump",
+      "KeeperOp",
+      "RandomOp",
+      "PlayerSelect",
+      "CallSub",
+      "RetSub",
+      "PlayerYield"
+    ],
+    "removed_legacy_macro_blocks": 10,
+    "gpu_cfg_max_blocks": 64,
+    "geomean_vs_v07_1t_pct": 16.14,
+    "geomean_vs_v07_16t_pct": 68.83,
+    "geomean_vs_v07_best_pct": 18.83,
+    "geomean_vs_v08_1t_pct": 14.39
   }
 }

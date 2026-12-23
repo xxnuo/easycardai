@@ -1,6 +1,5 @@
-//! Pure Zero-Prior Extended Basic-Block Kernels (Part B):
-//! `TargetedRuleLoop` — Declarative Table-Driven Multi-Card Interaction, Persistent Slots,
-//! 3-Frame Bounded Response Stack & Source Flip-Check Automaton.
+//! Pure Zero-Prior Table-Driven VPU Interaction, Persistent Slot & Bounded Response Helpers
+//! (invoked by `KeeperMicroOp::{InitPersistentSlots, BeginTargetedTurn, AdvanceTargetedOwner}` & `YieldDomain::{VpuTargetedActive, VpuTargetedResponse}`).
 
 use crate::compiler::CompiledRule;
 use crate::ir::{CardBehaviorKind, MAX_SEATS};
@@ -362,7 +361,20 @@ fn eliminate_seat(
     }
 }
 
-pub fn enter_targeted_loop(
+pub fn init_persistent_slots(rule: &CompiledRule, st: &mut VmState) {
+    st.resp_depth = 0;
+    st.turn_owner = st.pivot_seat;
+    st.current_seat = st.pivot_seat;
+    for s in 0..st.num_seats {
+        if st.seat_regs[s as usize][0] <= 0 {
+            st.seat_regs[s as usize][0] = 4;
+            st.seat_regs[s as usize][1] = 4;
+        }
+        recompute_seat_persistent_regs(rule, st, s);
+    }
+}
+
+pub fn begin_targeted_turn(
     rule: &CompiledRule,
     st: &mut VmState,
     turn_draw_count: u8,
@@ -371,17 +383,26 @@ pub fn enter_targeted_loop(
     wipe_pivot_g0: bool,
     unit_stake: i64,
 ) {
-    st.pending_mode = PendingMode::Sequential;
-    st.resp_depth = 0;
-    for s in 0..st.num_seats {
-        if st.seat_regs[s as usize][0] <= 0 {
-            st.seat_regs[s as usize][0] = 4;
-            st.seat_regs[s as usize][1] = 4;
-        }
-        recompute_seat_persistent_regs(rule, st, s);
-    }
+    st.last_action_tier = 0;
     let mut rng = state_rng(st, 0x7A26_E7ED_1009_0001);
-    start_seat_turn(rule, st, st.pivot_seat, turn_draw_count, dying_rescue_tag, bounty_draw_g1, wipe_pivot_g0, unit_stake, &mut rng);
+    start_seat_turn(
+        rule,
+        st,
+        st.turn_owner,
+        turn_draw_count,
+        dying_rescue_tag,
+        bounty_draw_g1,
+        wipe_pivot_g0,
+        unit_stake,
+        &mut rng,
+    );
+}
+
+pub fn advance_targeted_owner(st: &mut VmState) {
+    let nxt = next_alive_seat(st, st.turn_owner);
+    st.turn_owner = nxt;
+    st.current_seat = nxt;
+    st.resp_depth = 0;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -736,8 +757,8 @@ pub fn step_targeted_loop(
     bounty_draw_g1: u8,
     wipe_pivot_g0: bool,
     unit_stake: i64,
-    ev_cards: &mut Vec<(u8, u8)>,
-) -> String {
+    mut ev_cards: Option<&mut Vec<(u8, u8)>>,
+) {
     let pub_all = st.public_mask_all();
     let mut rng = state_rng(st, 0x9911_2233_4455_6677);
 
@@ -749,53 +770,52 @@ pub fn step_targeted_loop(
                 if action.num_pairs > 0 {
                     let tid = action.pairs[0].0;
                     move_cards_by_type_public(st, ZONE_STAGING, zone_seat_private(actor), tid, 1, pub_all);
-                    ev_cards.push((tid, 1));
+                    if let Some(ev) = ev_cards.as_deref_mut() { ev.push((tid, 1)); }
                 }
                 advance_mask_or_pop(st, actor, ZONE_STAGING, pub_all);
-                return format!("Seat {} drafted 1 card from Staging", actor);
+                return;
             }
             RF_DISCARD_EXCESS => {
                 if action.num_pairs > 0 {
                     let tid = action.pairs[0].0;
                     move_cards_by_type_public(st, zone_seat_private(actor), ZONE_PUBLIC, tid, 1, pub_all);
-                    ev_cards.push((tid, 1));
+                    if let Some(ev) = ev_cards.as_deref_mut() { ev.push((tid, 1)); }
                 }
                 let rem = rf.delta_reg0 - 1;
                 if rem > 0 && st.zone_totals[zone_seat_private(actor) as usize] > 0 {
                     st.resp_stack[(st.resp_depth - 1) as usize].delta_reg0 = rem;
                 } else {
                     pop_resp_frame(st);
-                    let nxt = next_alive_seat(st, st.turn_owner);
-                    start_seat_turn(rule, st, nxt, turn_draw_count, dying_rescue_tag, bounty_draw_g1, wipe_pivot_g0, unit_stake, &mut rng);
+                    st.last_action_tier = 255;
                 }
-                return format!("Seat {} discarded 1 excess card", actor);
+                return;
             }
             RF_DYING_RESCUE => {
                 if action.op == ActionOp::EmitSubset && action.num_pairs > 0 {
                     let tid = action.pairs[0].0;
                     move_cards_by_type_public(st, zone_seat_private(actor), ZONE_PUBLIC, tid, 1, pub_all);
-                    ev_cards.push((tid, 1));
+                    if let Some(ev) = ev_cards.as_deref_mut() { ev.push((tid, 1)); }
                     let v = rf.victim_seat as usize;
                     st.seat_regs[v][0] = (st.seat_regs[v][0] + 1).min(st.seat_regs[v][1]);
                     if st.seat_regs[v][0] >= 1 {
                         pop_resp_frame(st);
-                        return format!("Seat {} rescued Seat {}", actor, rf.victim_seat);
+                        return;
                     }
                     if !seat_holds_response_tag(rule, st, actor, rf.required_tag) {
                         advance_rescue_or_eliminate(rule, st, actor, bounty_draw_g1, wipe_pivot_g0, unit_stake, &mut rng);
                     }
-                    return format!("Seat {} recovered +1 on Seat {}", actor, rf.victim_seat);
+                    return;
                 }
                 advance_rescue_or_eliminate(rule, st, actor, bounty_draw_g1, wipe_pivot_g0, unit_stake, &mut rng);
-                return format!("Seat {} declined rescue for Seat {}", actor, rf.victim_seat);
+                return;
             }
             RF_COUNTER_WINDOW => {
                 if action.op == ActionOp::EmitSubset && action.num_pairs > 0 {
                     let tid = action.pairs[0].0;
                     move_cards_by_type_public(st, zone_seat_private(actor), ZONE_PUBLIC, tid, 1, pub_all);
-                    ev_cards.push((tid, 1));
+                    if let Some(ev) = ev_cards.as_deref_mut() { ev.push((tid, 1)); }
                     pop_resp_frame(st);
-                    return format!("Seat {} countered effect", actor);
+                    return;
                 }
                 let rem_mask = rf.pending_seats_mask & !(1u16 << actor);
                 if rem_mask != 0 {
@@ -803,37 +823,37 @@ pub fn step_targeted_loop(
                     st.resp_stack[(st.resp_depth - 1) as usize].pending_seats_mask = rem_mask;
                     st.resp_stack[(st.resp_depth - 1) as usize].responder_seat = nxt;
                     st.current_seat = nxt;
-                    return format!("Seat {} passed counter window", actor);
+                    return;
                 }
                 pop_resp_frame(st);
                 execute_scroll_effect(rule, st, rf.source_seat, rf.victim_seat, rf.pending_card_id, rf.delta_reg0, dying_rescue_tag, bounty_draw_g1, wipe_pivot_g0, unit_stake, &mut rng);
-                return "Counter window passed -> resolved".into();
+                return;
             }
             RF_SINGLE_PROMPT => {
                 pop_resp_frame(st);
                 if action.op == ActionOp::EmitSubset && action.num_pairs > 0 {
                     let tid = action.pairs[0].0;
                     move_cards_by_type_public(st, zone_seat_private(actor), ZONE_PUBLIC, tid, 1, pub_all);
-                    ev_cards.push((tid, 1));
-                    return format!("Seat {} responded to prompt", actor);
+                    if let Some(ev) = ev_cards.as_deref_mut() { ev.push((tid, 1)); }
+                    return;
                 }
                 apply_reg0_damage_or_dying(rule, st, rf.source_seat, actor, rf.delta_reg0, dying_rescue_tag, bounty_draw_g1, wipe_pivot_g0, unit_stake, &mut rng);
-                return format!("Seat {} took {} reg0 delta", actor, rf.delta_reg0);
+                return;
             }
             RF_ALT_CONTEST => {
                 if action.op == ActionOp::EmitSubset && action.num_pairs > 0 {
                     let tid = action.pairs[0].0;
                     move_cards_by_type_public(st, zone_seat_private(actor), ZONE_PUBLIC, tid, 1, pub_all);
-                    ev_cards.push((tid, 1));
+                    if let Some(ev) = ev_cards.as_deref_mut() { ev.push((tid, 1)); }
                     let other = rf.source_seat;
                     st.resp_stack[(st.resp_depth - 1) as usize].source_seat = actor;
                     st.resp_stack[(st.resp_depth - 1) as usize].responder_seat = other;
                     st.current_seat = other;
-                    return format!("Seat {} contested -> Seat {}", actor, other);
+                    return;
                 }
                 pop_resp_frame(st);
                 apply_reg0_damage_or_dying(rule, st, rf.source_seat, actor, rf.delta_reg0, dying_rescue_tag, bounty_draw_g1, wipe_pivot_g0, unit_stake, &mut rng);
-                return format!("Seat {} yielded contest ({} reg0)", actor, rf.delta_reg0);
+                return;
             }
             RF_BROADCAST_PROMPT => {
                 let rem_mask = (rf.pending_seats_mask & !(1u16 << actor)) & !st.eliminated_mask;
@@ -848,37 +868,38 @@ pub fn step_targeted_loop(
                 if action.op == ActionOp::EmitSubset && action.num_pairs > 0 {
                     let tid = action.pairs[0].0;
                     move_cards_by_type_public(st, zone_seat_private(actor), ZONE_PUBLIC, tid, 1, pub_all);
-                    ev_cards.push((tid, 1));
-                    return format!("Seat {} answered broadcast", actor);
+                    if let Some(ev) = ev_cards.as_deref_mut() { ev.push((tid, 1)); }
+                    return;
                 }
                 apply_reg0_damage_or_dying(rule, st, rf.source_seat, actor, rf.delta_reg0, dying_rescue_tag, bounty_draw_g1, wipe_pivot_g0, unit_stake, &mut rng);
-                return format!("Seat {} hit by broadcast ({} reg0)", actor, rf.delta_reg0);
+                return;
             }
             RF_DELEGATE_SLOT0 => {
                 pop_resp_frame(st);
                 if action.op == ActionOp::EmitSubset && action.num_pairs > 0 {
                     let tid = action.pairs[0].0;
                     move_cards_by_type_public(st, zone_seat_private(actor), ZONE_PUBLIC, tid, 1, pub_all);
-                    ev_cards.push((tid, 1));
+                    if let Some(ev) = ev_cards.as_deref_mut() { ev.push((tid, 1)); }
                     resolve_strike_on_target(rule, st, actor, rf.victim_seat, tid, rf.delta_reg0, dying_rescue_tag, bounty_draw_g1, wipe_pivot_g0, unit_stake, &mut rng);
-                    return format!("Seat {} delegated strike -> Seat {}", actor, rf.victim_seat);
+                    return;
                 }
                 if let Some(w_idx) = has_public_slot(st, actor, 0) {
                     let w_tid = st.instances[w_idx].type_id;
                     move_inst_direct_public(st, w_idx, zone_seat_private(rf.source_seat), pub_all);
-                    ev_cards.push((w_tid, 1));
+                    if let Some(ev) = ev_cards.as_deref_mut() { ev.push((w_tid, 1)); }
                     recompute_seat_persistent_regs(rule, st, actor);
                 }
-                return format!("Seat {} surrendered slot-0 -> Seat {}", actor, rf.source_seat);
+                return;
             }
             _ => {
                 pop_resp_frame(st);
-                return "Cleared frame".into();
+                return;
             }
         }
     }
 
-    dispatch_active_turn_action(rule, st, action, turn_draw_count, dying_rescue_tag, bounty_draw_g1, wipe_pivot_g0, unit_stake, ev_cards, &mut rng)
+    let _ = turn_draw_count;
+    dispatch_active_turn_action(rule, st, action, dying_rescue_tag, bounty_draw_g1, wipe_pivot_g0, unit_stake, ev_cards, &mut rng)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -886,30 +907,28 @@ fn dispatch_active_turn_action(
     rule: &CompiledRule,
     st: &mut VmState,
     action: VmAction,
-    turn_draw_count: u8,
     dying_rescue_tag: u8,
     bounty_draw_g1: u8,
     wipe_pivot_g0: bool,
     unit_stake: i64,
-    ev_cards: &mut Vec<(u8, u8)>,
+    mut ev_cards: Option<&mut Vec<(u8, u8)>>,
     rng: &mut FastRng,
-) -> String {
+) {
     let pub_all = st.public_mask_all();
     let actor = st.current_seat;
     if action.op == ActionOp::Pass || action.num_pairs == 0 {
         if !maybe_push_end_discard(st, actor) {
-            let nxt = next_alive_seat(st, actor);
-            start_seat_turn(rule, st, nxt, turn_draw_count, dying_rescue_tag, bounty_draw_g1, wipe_pivot_g0, unit_stake, rng);
+            st.last_action_tier = 255;
         }
-        return format!("Seat {} ended play phase", actor);
+        return;
     }
 
     let tid = action.pairs[0].0;
-    ev_cards.push((tid, 1));
+    if let Some(ev) = ev_cards.as_deref_mut() { ev.push((tid, 1)); }
     st.emit_counts[actor as usize] = st.emit_counts[actor as usize].saturating_add(1);
     let Some(beh) = rule.behavior_table[tid as usize] else {
         move_cards_by_type_public(st, zone_seat_private(actor), ZONE_PUBLIC, tid, 1, pub_all);
-        return format!("Seat {} played card {}", actor, tid);
+        return;
     };
 
     match beh {
@@ -919,25 +938,21 @@ fn dispatch_active_turn_action(
             }
             move_one_with_order(st, zone_seat_private(actor), zone_seat_public(actor), tid, slot_id, pub_all);
             recompute_seat_persistent_regs(rule, st, actor);
-            format!("Seat {} installed slot {}", actor, slot_id)
         }
         CardBehaviorKind::AttachDelayedFlip { slot_id, .. } => {
             let dst = (action.target_seat.max(0) as u8).min(st.num_seats - 1);
             move_one_with_order(st, zone_seat_private(actor), zone_seat_public(dst), tid, slot_id, pub_all);
-            format!("Seat {} attached delayed slot {} -> Seat {}", actor, slot_id, dst)
         }
         CardBehaviorKind::LimitedStrike { delta_reg0, .. } => {
             move_cards_by_type_public(st, zone_seat_private(actor), ZONE_PUBLIC, tid, 1, pub_all);
             st.seat_regs[actor as usize][6] += 1;
             let victim = (action.target_seat.max(0) as u8).min(st.num_seats - 1);
             resolve_strike_on_target(rule, st, actor, victim, tid, delta_reg0, dying_rescue_tag, bounty_draw_g1, wipe_pivot_g0, unit_stake, rng);
-            format!("Seat {} struck Seat {}", actor, victim)
         }
         CardBehaviorKind::RestoreReg0 { delta_reg0, .. } => {
             move_cards_by_type_public(st, zone_seat_private(actor), ZONE_PUBLIC, tid, 1, pub_all);
             let s = actor as usize;
             st.seat_regs[s][0] = (st.seat_regs[s][0] + delta_reg0 as i32).min(st.seat_regs[s][1]);
-            format!("Seat {} restored +{} reg0", actor, delta_reg0)
         }
         CardBehaviorKind::DrawCards { counter_tag, .. }
         | CardBehaviorKind::ExtractFromTarget { counter_tag, .. }
@@ -966,11 +981,9 @@ fn dispatch_active_turn_action(
             } else {
                 execute_scroll_effect(rule, st, actor, tgt, tid, action.param, dying_rescue_tag, bounty_draw_g1, wipe_pivot_g0, unit_stake, rng);
             }
-            format!("Seat {} invoked rule card {} -> target {}", actor, tid, tgt)
         }
         CardBehaviorKind::ResponseOnly { .. } => {
             move_cards_by_type_public(st, zone_seat_private(actor), ZONE_PUBLIC, tid, 1, pub_all);
-            "Response card discarded".into()
         }
     }
 }

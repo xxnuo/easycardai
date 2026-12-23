@@ -1,5 +1,5 @@
 import {
-  Block,
+  Flows,
   Card,
   Cards,
   defineProgram,
@@ -62,21 +62,17 @@ export default defineProgram({
     initialActor: { HolderOfCard: PIVOT_CARD_ID },
   }),
   blocks: [
-    Block.secretPartitionAssign("assign_roles", {
-      mode: {
-        ByCardHolders: {
-          pivot_card: PIVOT_CARD_ID,
-          ally_card: ALLY_CARD_ID,
-          solo_stake_scale: 2,
-        },
-      },
+    Flows.assignRolesByCardHolders("assign_roles", {
+      pivotCard: PIVOT_CARD_ID,
+      allyCard: ALLY_CARD_ID,
+      soloStakeScale: 2,
       nextBlock: "baohuang_main_loop",
     }),
-    Block.subsetCompareLoop("baohuang_main_loop", {
+    Flows.climbingLoop("baohuang_main_loop", {
       allowPass: true,
       scaleMinTier: 3,
       revealPartitionOnEmitIds: [ALLY_CARD_ID],
-      termination: "PartitionGroupAllFinished",
+      finishAllInGroup: true,
       transfer: Transfers.groupFinishOrder(30, 20, 10),
     }),
   ],

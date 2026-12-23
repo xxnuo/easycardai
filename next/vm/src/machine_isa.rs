@@ -1,16 +1,18 @@
-//! `unigame-vm` v0.8 RISC ISA Closure Execution Helpers:
+//! `unigame-vm` v0.9 Pure RISC/VPU Instruction Execution Core:
 //! 1. 4-Frame Call/Interrupt Stack (`FrameStack[0..4]`: `CallSub` / `RetSub`)
-//! 2. Register `ALU` (`AluCompute`, `ReduceSeats`, `TransferMoneyVar`, `QueryBestPattern`, `QuerySitePiece`)
+//! 2. Register `ALU`, Permissioned Partitions, `Money` Scaling & Bilateral `SettleMatrix`
 //! 3. Physical Container `site_id` Indexed, Ordered (`Top` / `Bottom`) & Graph-Edge (`edges`) Addressing
-//! 4. Multi-Domain `PlayerYield` (`IntRange`, `BoardSite`) & `PriorityInterrupt` Scheduler
+//! 4. Multi-Domain & VPU Vector `PlayerYield` (`IntRange`, `DiscreteOptions`, `BoardSite`, `Vpu*`)
 
 use crate::compiler::{CompiledRule, BLOCK_HALT};
 use crate::ir::*;
 use crate::machine::{
-    enter_block_public, move_inst_direct_public, refresh_dynamic_attrs, resolve_seat_ref_public,
+    count_unfinished_seats_public, enter_block_public, expose_zone_to_mask_public,
+    find_partner_or_next_unfinished_public, move_cards_by_type_public, move_inst_direct_public,
+    next_unfinished_seat_public, refresh_dynamic_attrs, resolve_seat_ref_public,
 };
 use crate::machine_automaton::{resolve_box_addr, resolve_seat_targets, resolve_vis_mask};
-use crate::pattern::generate_subset_actions;
+use crate::pattern::{generate_subset_actions, is_ready_for_partition, matches_any_partition};
 use crate::state::*;
 
 #[inline]
@@ -53,6 +55,38 @@ pub fn eval_var_operand(
         VarOperand::NumSeats => st.num_seats as i32,
         VarOperand::SeatIndex(sr) => res_sr(sr) as i32,
         VarOperand::FrameDepth => st.frame_depth as i32,
+        VarOperand::RedealCount => st.redeal_count as i32,
+        VarOperand::FinishCount => st.finish_count as i32,
+        VarOperand::UnfinishedCount => count_unfinished_seats_public(st) as i32,
+        VarOperand::LastActionOpCode => st.last_action_op as i32,
+        VarOperand::LastActionActor => st.last_action_actor as i32,
+        VarOperand::LastActionTier => st.last_action_tier as i32,
+        VarOperand::LastActionParam => st.last_action_param as i32,
+        VarOperand::PartitionGroupOf(sr) => st.partition_group[res_sr(sr) as usize] as i32,
+        VarOperand::PartitionGroupFinished(sr) => {
+            let s0 = if matches!(sr, SeatRef::CurrentActor)
+                && (st.finished_mask & (1u16 << st.last_action_actor)) != 0
+            {
+                st.last_action_actor as usize
+            } else {
+                res_sr(sr) as usize
+            };
+            let grp = st.partition_group[s0];
+            let all_done = grp != 255
+                && (0..(st.num_seats as usize)).all(|s| {
+                    st.partition_group[s] != grp || (st.finished_mask & (1u16 << s)) != 0
+                });
+            i32::from(all_done || (st.finish_count + 1 >= st.num_seats))
+        }
+        VarOperand::EmitCount(sr) => st.emit_counts[res_sr(sr) as usize] as i32,
+        VarOperand::NonPivotEmitSum => (0..(st.num_seats as usize))
+            .filter(|&s| s != (st.pivot_seat as usize))
+            .map(|s| st.emit_counts[s] as i32)
+            .sum(),
+        VarOperand::TrickPlaysTaken => st.trick_plays_taken as i32,
+        VarOperand::RespDepth => st.resp_depth as i32,
+        VarOperand::InterruptPendingCount => st.interrupt_pending_mask.count_ones() as i32,
+        VarOperand::IsTerminalState => i32::from(st.is_terminal()),
     }
 }
 
@@ -239,8 +273,8 @@ pub fn compute_dst_site_id(st: &VmState, dst_z: u8, to_site: SiteSel) -> u16 {
 }
 
 pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicroOp) {
-    match *op {
-        KeeperMicroOp::AluCompute {
+    match op {
+        &KeeperMicroOp::AluCompute {
             dst,
             op: bin,
             lhs,
@@ -252,7 +286,7 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
             let res = eval_alu_binop(bin, a, b);
             write_var_dest(rule, st, dst, res, Some(vis), None);
         }
-        KeeperMicroOp::ReduceSeats {
+        &KeeperMicroOp::ReduceSeats {
             dst,
             reg,
             mode,
@@ -296,7 +330,7 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
             };
             write_var_dest(rule, st, dst, out_v, None, None);
         }
-        KeeperMicroOp::TransferMoneyVar {
+        &KeeperMicroOp::TransferMoneyVar {
             from_seat,
             to_seat,
             amount,
@@ -332,7 +366,7 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
                 (None, None) => {}
             }
         }
-        KeeperMicroOp::QueryBestPattern {
+        &KeeperMicroOp::QueryBestPattern {
             box_a,
             box_b,
             out_score_var,
@@ -372,7 +406,7 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
                 .unwrap_or(0);
             write_var_dest(rule, st, out_score_var, best_score, None, None);
         }
-        KeeperMicroOp::QuerySitePiece {
+        &KeeperMicroOp::QuerySitePiece {
             box_addr,
             site,
             out_type_var,
@@ -397,22 +431,563 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
                 write_var_dest(rule, st, rdst, rnk, None, None);
             }
         }
-        KeeperMicroOp::SetCurrentSeat { seat, step_offset } => {
+        &KeeperMicroOp::SetCurrentSeat { seat, step_offset } => {
             let base = resolve_seat_ref_public(rule, st, seat) as i32;
             let n = (st.num_seats as i32).max(1);
             st.current_seat = (base + (step_offset as i32)).rem_euclid(n) as u8;
         }
-        KeeperMicroOp::SetTerminal { winning_group_var } => {
+        &KeeperMicroOp::SetTerminal { winning_group_var } => {
             if let Some(wv) = winning_group_var {
                 st.winning_group = eval_var_operand(rule, st, wv, None).clamp(-1, 127) as i8;
             }
             st.pending_mode = PendingMode::Terminal;
         }
+        &KeeperMicroOp::FindCardHolder { card_id, out_var } => {
+            let mut found = st.pivot_seat as i32;
+            if (card_id as usize) < MAX_TYPES {
+                for s in 0..st.num_seats {
+                    if st.zone_counts[zone_seat_private(s) as usize][card_id as usize] > 0 {
+                        found = s as i32;
+                        break;
+                    }
+                }
+            }
+            write_var_dest(rule, st, out_var, found, None, None);
+        }
+        &KeeperMicroOp::SetPartition {
+            target,
+            group,
+            vis,
+            set_pivot,
+        } => {
+            let grp = eval_var_operand(rule, st, group, None).clamp(0, 255) as u8;
+            let mask = resolve_seat_targets(rule, st, target);
+            for s in 0..st.num_seats {
+                if (mask & (1u16 << s)) != 0 {
+                    st.partition_group[s as usize] = grp;
+                    st.partition_known_mask[s as usize] =
+                        resolve_vis_mask(st, vis, Some(s), Some(s));
+                    if set_pivot {
+                        st.pivot_seat = s;
+                        st.current_seat = s;
+                    }
+                }
+            }
+        }
+        &KeeperMicroOp::SetPartitionByVar {
+            seat_var,
+            group,
+            vis,
+            set_pivot,
+        } => {
+            let raw_s = eval_var_operand(rule, st, seat_var, None);
+            let s = if raw_s < 0 {
+                st.pivot_seat
+            } else {
+                (raw_s as u8).min(st.num_seats.saturating_sub(1))
+            };
+            let grp = eval_var_operand(rule, st, group, None).clamp(0, 255) as u8;
+            st.partition_group[s as usize] = grp;
+            st.partition_known_mask[s as usize] = resolve_vis_mask(st, vis, Some(s), Some(s));
+            if set_pivot {
+                st.pivot_seat = s;
+                st.current_seat = s;
+            }
+        }
+        &KeeperMicroOp::ExposeBox { target_box, vis } => {
+            let (z, owner) = resolve_box_addr(rule, st, target_box, None);
+            let m = resolve_vis_mask(st, vis, owner, owner);
+            expose_zone_to_mask_public(st, z, m);
+        }
+        &KeeperMicroOp::ScaleMoney {
+            target_seat,
+            factor,
+            is_floor,
+        } => {
+            let f = eval_var_operand(rule, st, factor, None).max(1);
+            if let Some(sr) = target_seat {
+                let s = resolve_seat_ref_public(rule, st, sr);
+                st.money.scale_seat(s, f);
+            } else if is_floor {
+                if f > st.money.global_mult {
+                    st.money.global_mult = f.min(rule.spec.money.mult_cap.max(1));
+                }
+            } else {
+                st.money.scale_global(&rule.spec.money, f);
+            }
+        }
+        &KeeperMicroOp::ApplySeatMultipliers {
+            factor_seat_reg,
+            expose_flag_seat_reg,
+        } => {
+            let pub_all = st.public_mask_all();
+            let freg = (factor_seat_reg as usize).min(MAX_SEAT_REGS - 1);
+            for s in 0..st.num_seats {
+                let f = st.seat_regs[s as usize][freg].max(1);
+                st.money.scale_seat(s, f);
+                if let Some(ereg) = expose_flag_seat_reg {
+                    if (ereg as usize) < MAX_SEAT_REGS && st.seat_regs[s as usize][ereg as usize] > 0
+                    {
+                        expose_zone_to_mask_public(st, zone_seat_private(s), pub_all);
+                    }
+                }
+            }
+        }
+        KeeperMicroOp::ConfigCardMask {
+            is_reveal_on_emit,
+            card_ids,
+        } => {
+            let mut m = 0u128;
+            for &id in card_ids {
+                if (id as usize) < MAX_TYPES {
+                    m |= 1u128 << id;
+                }
+            }
+            if *is_reveal_on_emit {
+                st.reveal_emit_mask = m;
+            } else {
+                st.locked_mask = m;
+            }
+        }
+        &KeeperMicroOp::ResetSubsetRound { set_actor_to_pivot } => {
+            st.mem_slots[MEM_ACTIVE_SUBSET] = MemPlaySlot::default();
+            st.consecutive_passes = 0;
+            st.opposite_tried = false;
+            if set_actor_to_pivot {
+                st.current_seat = st.pivot_seat;
+            }
+        }
+        &KeeperMicroOp::RouteAfterSubsetEmit {
+            non_pivot_threshold_reg,
+            opposite_priority_offset,
+            collect_staging_score,
+        } => {
+            let actor = st.last_action_actor;
+            let src = zone_seat_private(actor) as usize;
+            let rem_cards = st.zone_totals[src];
+            let thresh = match non_pivot_threshold_reg {
+                Some(hreg) if actor != st.pivot_seat && (hreg as usize) < MAX_REGS => {
+                    st.regs[hreg as usize].max(0) as u16
+                }
+                _ => 0u16,
+            };
+            if rem_cards <= thresh && (st.finished_mask & (1u16 << actor)) == 0 {
+                st.finished_mask |= 1u16 << actor;
+                st.finish_order[st.finish_count as usize] = actor;
+                st.finish_count += 1;
+                if collect_staging_score && st.staging_score_acc != 0 {
+                    st.captured_scores[actor as usize] += st.staging_score_acc;
+                    st.staging_score_acc = 0;
+                }
+            }
+            if let Some(off) = opposite_priority_offset {
+                let opp = (actor + off) % st.num_seats;
+                if opp != actor && (st.finished_mask & (1u16 << opp)) == 0 {
+                    st.opposite_tried = true;
+                    st.current_seat = opp;
+                    return;
+                }
+            }
+            st.current_seat = next_unfinished_seat_public(st, actor);
+        }
+        &KeeperMicroOp::AdvanceSubsetPass {
+            collect_staging_score,
+            opposite_priority_offset,
+        } => {
+            let actor = st.last_action_actor;
+            let active_not_finished = count_unfinished_seats_public(st);
+            let owner = st.mem_slots[MEM_ACTIVE_SUBSET].owner_seat;
+            let needed_passes = if (st.finished_mask & (1u16 << owner)) != 0 {
+                active_not_finished
+            } else {
+                active_not_finished.saturating_sub(1)
+            };
+
+            if st.consecutive_passes >= needed_passes {
+                if collect_staging_score && st.staging_score_acc != 0 {
+                    st.captured_scores[owner as usize] += st.staging_score_acc;
+                    st.staging_score_acc = 0;
+                }
+                st.mem_slots[MEM_ACTIVE_SUBSET] = MemPlaySlot::default();
+                st.consecutive_passes = 0;
+                st.opposite_tried = false;
+                st.current_seat = if (st.finished_mask & (1u16 << owner)) != 0 {
+                    find_partner_or_next_unfinished_public(st, owner)
+                } else {
+                    owner
+                };
+            } else if st.opposite_tried && st.consecutive_passes == 1 {
+                let mut nxt = next_unfinished_seat_public(st, owner);
+                if nxt == actor {
+                    nxt = next_unfinished_seat_public(st, actor);
+                }
+                st.current_seat = nxt;
+            } else {
+                let mut nxt = next_unfinished_seat_public(st, actor);
+                if st.opposite_tried {
+                    if let Some(off) = opposite_priority_offset {
+                        let opp = (owner + off) % st.num_seats;
+                        if nxt == opp {
+                            nxt = next_unfinished_seat_public(st, opp);
+                        }
+                    }
+                }
+                st.current_seat = nxt;
+            }
+        }
+        &KeeperMicroOp::SettleMatrix { rule: spec_m } => {
+            exec_settle_matrix(rule, st, spec_m);
+        }
+        &KeeperMicroOp::AdvanceNextUnfinished {
+            from_interrupt_source,
+        } => {
+            let base = if from_interrupt_source {
+                st.interrupt_source_seat
+            } else {
+                st.current_seat
+            };
+            st.current_seat = next_unfinished_seat_public(st, base);
+        }
+        &KeeperMicroOp::PreparePartitionClaimInterrupt {
+            chain_groups_mask,
+            chain_next_seat_only,
+            allow_triplet_claim,
+            allow_quad_claim,
+        } => {
+            let emitter = st.last_action_actor;
+            let card = st.interrupt_card_type;
+            st.interrupt_source_seat = emitter;
+            st.interrupt_best_prio = 0;
+            let mut cand_mask = 0u16;
+            let next_seat = next_unfinished_seat_public(st, emitter);
+            for s in 0..st.num_seats {
+                if s == emitter || (st.finished_mask & (1u16 << s)) != 0 {
+                    continue;
+                }
+                if seat_has_partition_claim(
+                    rule,
+                    st,
+                    s,
+                    card,
+                    s == next_seat,
+                    chain_groups_mask,
+                    chain_next_seat_only,
+                    allow_triplet_claim,
+                    allow_quad_claim,
+                ) {
+                    cand_mask |= 1u16 << s;
+                }
+            }
+            st.interrupt_pending_mask = cand_mask;
+        }
+        &KeeperMicroOp::ResetTrickRound {
+            set_leader_to_pivot,
+        } => {
+            crate::machine_trick::reset_trick_round(st, set_leader_to_pivot);
+        }
+        KeeperMicroOp::CompleteTrickRound => {
+            crate::machine_trick::complete_trick_round(st);
+        }
+        KeeperMicroOp::InitPersistentSlots => {
+            crate::machine_targeted::init_persistent_slots(rule, st);
+        }
+        &KeeperMicroOp::BeginTargetedTurn {
+            turn_draw_count,
+            dying_rescue_tag,
+            bounty_draw_on_group1_elim,
+            wipe_pivot_on_group0_elim,
+            unit_stake,
+        } => {
+            crate::machine_targeted::begin_targeted_turn(
+                rule,
+                st,
+                turn_draw_count,
+                dying_rescue_tag,
+                bounty_draw_on_group1_elim,
+                wipe_pivot_on_group0_elim,
+                unit_stake,
+            );
+        }
+        KeeperMicroOp::AdvanceTargetedOwner => {
+            crate::machine_targeted::advance_targeted_owner(st);
+        }
         _ => {}
     }
 }
 
-pub fn enter_player_yield(rule: &CompiledRule, st: &mut VmState, schedule: &YieldSchedule) {
+fn exec_settle_matrix(rule: &CompiledRule, st: &mut VmState, spec_m: MatrixSettleSpec) {
+    match spec_m {
+        MatrixSettleSpec::PivotAsymmetricZeroSum { unit_stake } => {
+            let first_winner = st.finish_order[0];
+            let win_grp = st.partition_group[first_winner as usize];
+            st.winning_group = win_grp as i8;
+            let pivot = st.pivot_seat as usize;
+            let pivot_won = st.partition_group[pivot] == win_grp;
+            let mut raw_owed = [[0i64; MAX_SEATS]; MAX_SEATS];
+            let mut winner_mask = 0u16;
+            for s in 0..(st.num_seats as usize) {
+                if st.partition_group[s] == win_grp {
+                    winner_mask |= 1u16 << s;
+                }
+                if s == pivot {
+                    continue;
+                }
+                let edge_stake = unit_stake
+                    .saturating_mul(st.money.global_mult as i64)
+                    .saturating_mul(st.money.seat_mult[pivot] as i64)
+                    .saturating_mul(st.money.seat_mult[s] as i64);
+                if pivot_won {
+                    raw_owed[s][pivot] = edge_stake;
+                } else {
+                    raw_owed[pivot][s] = edge_stake;
+                }
+            }
+            st.money.transfer_matrix(&rule.spec.money, &raw_owed);
+            st.money.award_pot(winner_mask);
+        }
+        MatrixSettleSpec::PartitionFinishOrder {
+            both_top_stake,
+            first_third_stake,
+            first_last_stake,
+        } => {
+            let first_winner = st.finish_order[0];
+            let win_grp = st.partition_group[first_winner as usize];
+            st.winning_group = win_grp as i8;
+            let mut partner_rank = 3usize;
+            for r in 1..(st.finish_count as usize) {
+                if st.partition_group[st.finish_order[r] as usize] == win_grp {
+                    partner_rank = r;
+                    break;
+                }
+            }
+            let pts = (match partner_rank {
+                1 => both_top_stake,
+                2 => first_third_stake,
+                _ => first_last_stake,
+            })
+            .saturating_mul(st.money.global_mult as i64);
+            let mut raw_owed = [[0i64; MAX_SEATS]; MAX_SEATS];
+            let mut winners = [0usize; MAX_SEATS];
+            let mut losers = [0usize; MAX_SEATS];
+            let (mut nw, mut nl) = (0usize, 0usize);
+            let mut winner_mask = 0u16;
+            for s in 0..(st.num_seats as usize) {
+                if st.partition_group[s] == win_grp {
+                    winners[nw] = s;
+                    nw += 1;
+                    winner_mask |= 1u16 << s;
+                } else {
+                    losers[nl] = s;
+                    nl += 1;
+                }
+            }
+            if nw == nl {
+                for i in 0..nl {
+                    raw_owed[losers[i]][winners[i]] = pts;
+                }
+            } else if nw > 0 {
+                let each = (pts / (nw as i64)).max(1);
+                for &l in &losers[..nl] {
+                    for &w in &winners[..nw] {
+                        raw_owed[l][w] = each;
+                    }
+                }
+            }
+            st.money.transfer_matrix(&rule.spec.money, &raw_owed);
+            st.money.award_pot(winner_mask);
+        }
+        MatrixSettleSpec::CapturedScoreDiff { stake_per_point } => {
+            if st.staging_score_acc != 0 {
+                st.captured_scores[st.last_action_actor as usize] += st.staging_score_acc;
+                st.staging_score_acc = 0;
+            }
+            let first_winner = st.finish_order[0];
+            let win_grp = st.partition_group[first_winner as usize];
+            st.winning_group = win_grp as i8;
+            let (mut win_pts, mut lose_pts) = (0i64, 0i64);
+            let mut winners = [0usize; MAX_SEATS];
+            let mut losers = [0usize; MAX_SEATS];
+            let (mut nw, mut nl) = (0usize, 0usize);
+            let mut winner_mask = 0u16;
+            for s in 0..(st.num_seats as usize) {
+                if st.partition_group[s] == win_grp {
+                    win_pts += st.captured_scores[s] as i64;
+                    winners[nw] = s;
+                    nw += 1;
+                    winner_mask |= 1u16 << s;
+                } else {
+                    lose_pts += st.captured_scores[s] as i64;
+                    losers[nl] = s;
+                    nl += 1;
+                }
+            }
+            let stake = (win_pts - lose_pts)
+                .max(1)
+                .saturating_mul(stake_per_point)
+                .saturating_mul(st.money.global_mult as i64);
+            let mut raw_owed = [[0i64; MAX_SEATS]; MAX_SEATS];
+            if nw > 0 {
+                for (idx, &l) in losers[..nl].iter().enumerate() {
+                    raw_owed[l][winners[idx % nw]] = stake;
+                }
+            }
+            st.money.transfer_matrix(&rule.spec.money, &raw_owed);
+            st.money.award_pot(winner_mask);
+        }
+        MatrixSettleSpec::ReadyPartitions { stake } => {
+            if stake > 0 {
+                let mut ready_mask = 0u16;
+                let mut unready_mask = 0u16;
+                for s in 0..st.num_seats {
+                    if (st.finished_mask & (1u16 << s)) != 0 {
+                        continue;
+                    }
+                    let hz = zone_seat_private(s) as usize;
+                    if is_ready_for_partition(rule, &st.zone_counts[hz], st.wild_mask) {
+                        ready_mask |= 1u16 << s;
+                    } else {
+                        unready_mask |= 1u16 << s;
+                    }
+                }
+                if ready_mask != 0 && unready_mask != 0 {
+                    let mut mat = [[0i64; MAX_SEATS]; MAX_SEATS];
+                    for u in 0..(st.num_seats as usize) {
+                        if (unready_mask & (1u16 << u)) != 0 {
+                            for r in 0..(st.num_seats as usize) {
+                                if (ready_mask & (1u16 << r)) != 0 {
+                                    mat[u][r] = stake;
+                                }
+                            }
+                        }
+                    }
+                    st.money.transfer_matrix(&rule.spec.money, &mat);
+                }
+            }
+            if st.finish_count == 0 {
+                st.winning_group = -1;
+            }
+        }
+        MatrixSettleSpec::PartitionWin { is_self, stake } => {
+            let winner = st.current_seat;
+            if st.finish_count == 0 {
+                st.winning_group = st.partition_group[winner as usize] as i8;
+            }
+            let pts = stake.saturating_mul(st.money.global_mult as i64);
+            if is_self {
+                let mut mat = [[0i64; MAX_SEATS]; MAX_SEATS];
+                for s in 0..(st.num_seats as usize) {
+                    if s as u8 != winner && (st.finished_mask & (1u16 << s)) == 0 {
+                        mat[s][winner as usize] = pts;
+                    }
+                }
+                st.money.transfer_matrix(&rule.spec.money, &mat);
+            } else {
+                let emitter = st.interrupt_source_seat;
+                st.money.transfer_single(&rule.spec.money, emitter, winner, pts);
+            }
+            st.money.award_pot(1u16 << winner);
+            if (st.finished_mask & (1u16 << winner)) == 0 {
+                st.finished_mask |= 1u16 << winner;
+                st.finish_order[st.finish_count as usize] = winner;
+                st.finish_count += 1;
+            }
+        }
+        MatrixSettleSpec::InstantAllUnfinished { stake } => {
+            if stake > 0 {
+                let actor = st.current_seat;
+                let mut mat = [[0i64; MAX_SEATS]; MAX_SEATS];
+                for s in 0..(st.num_seats as usize) {
+                    if s as u8 != actor && (st.finished_mask & (1u16 << s)) == 0 {
+                        mat[s][actor as usize] = stake;
+                    }
+                }
+                st.money.transfer_matrix(&rule.spec.money, &mat);
+            }
+        }
+        MatrixSettleSpec::DirectInterruptEdge { stake } => {
+            if stake > 0 {
+                let emitter = st.interrupt_source_seat;
+                let winner = st.current_seat;
+                st.money
+                    .transfer_single(&rule.spec.money, emitter, winner, stake);
+            }
+        }
+        MatrixSettleSpec::CapturedTrickScores {
+            aux0_mult_single,
+            aux0_mult_pair,
+            non_pivot_target_score,
+            score_step,
+            unit_stake,
+        } => {
+            crate::machine_trick::settle_captured_trick_scores(
+                rule,
+                st,
+                aux0_mult_single,
+                aux0_mult_pair,
+                non_pivot_target_score,
+                score_step,
+                unit_stake,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seat_has_partition_claim(
+    rule: &CompiledRule,
+    st: &VmState,
+    actor: u8,
+    card: u8,
+    is_next: bool,
+    chain_groups_mask: u16,
+    chain_next_seat_only: bool,
+    allow_triplet_claim: bool,
+    allow_quad_claim: bool,
+) -> bool {
+    let hcounts = &st.zone_counts[zone_seat_private(actor) as usize];
+    if matches_any_partition(rule, hcounts, Some(card), st.wild_mask) {
+        return true;
+    }
+    if allow_quad_claim && hcounts[card as usize] >= 3 && st.source_cursor < st.source_end {
+        return true;
+    }
+    if allow_triplet_claim && hcounts[card as usize] >= 2 {
+        return true;
+    }
+    if (!chain_next_seat_only || is_next) && chain_groups_mask != 0 {
+        let cdef = &rule.spec.cards[card as usize];
+        if cdef.group >= 0
+            && (cdef.group as u16) < 16
+            && (chain_groups_mask & (1u16 << cdef.group)) != 0
+        {
+            let sc = cdef.coords[0];
+            if let Ok(g_idx) = rule.distinct_groups.binary_search(&cdef.group) {
+                let gmap = &rule.group_coord_mask[g_idx];
+                for (d1, d2) in [(-2i8, -1i8), (-1, 1), (1, 2)] {
+                    let (c1, c2) = (sc + d1, sc + d2);
+                    if c1 >= 1 && c2 >= 1 && (c1 as usize) < 32 && (c2 as usize) < 32 {
+                        let (m1, m2) = (gmap[c1 as usize], gmap[c2 as usize]);
+                        if m1 != 0 && m2 != 0 {
+                            let (t1, t2) =
+                                (m1.trailing_zeros() as usize, m2.trailing_zeros() as usize);
+                            if hcounts[t1] >= 1 && hcounts[t2] >= 1 {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn enter_player_yield(
+    rule: &CompiledRule,
+    st: &mut VmState,
+    schedule: &YieldSchedule,
+    domain: &YieldDomain,
+) {
     match schedule {
         YieldSchedule::Single(sr) => {
             st.pending_mode = PendingMode::Sequential;
@@ -427,7 +1002,11 @@ pub fn enter_player_yield(rule: &CompiledRule, st: &mut VmState, schedule: &Yiel
             let orig = resolve_seat_ref_public(rule, st, *origin_seat);
             st.pending_mode = PendingMode::PriorityInterrupt;
             st.interrupt_source_seat = orig;
-            st.interrupt_pending_mask = st.active_mask;
+            if !matches!(domain, YieldDomain::VpuPartitionClaim { .. })
+                || st.interrupt_pending_mask == 0
+            {
+                st.interrupt_pending_mask = st.active_mask;
+            }
             st.interrupt_best_prio = 0;
             st.interrupt_best_action = VmAction::empty(ActionOp::Pass, orig);
             st.current_seat = st.interrupt_pending_mask.trailing_zeros() as u8;
@@ -449,8 +1028,8 @@ pub fn legal_actions_player_yield(
     };
     let is_intr = matches!(schedule, YieldSchedule::PriorityInterrupt { .. });
 
-    match *domain {
-        YieldDomain::IntRange {
+    match domain {
+        &YieldDomain::IntRange {
             min_val,
             max_val,
             step_unit,
@@ -479,7 +1058,6 @@ pub fn legal_actions_player_yield(
                         push_int_opt(out, v, (k as u8) + 1);
                     }
                 } else {
-                    // Geometric ladder `[lo, lo+step, lo+2*step, lo+4*step, ..., hi]` (exact min, pot steps, & exact All-In `hi`!)
                     push_int_opt(out, lo, 1);
                     let mut mult = 1i64;
                     let mut b_idx = 2u8;
@@ -500,7 +1078,65 @@ pub fn legal_actions_player_yield(
                 out.push(VmAction::empty(ActionOp::Pass, actor));
             }
         }
-        YieldDomain::BoardSite {
+        YieldDomain::DiscreteOptions {
+            options,
+            allow_pass,
+            instant_max_if_card_count,
+            ..
+        } => {
+            let max_opt_param = options.iter().map(|o| o.param).max().unwrap_or(1);
+            let mut must_max = false;
+            if let Some((cid, req_c)) = *instant_max_if_card_count {
+                if (cid as usize) < MAX_TYPES
+                    && st.zone_counts[zone_seat_private(actor) as usize][cid as usize] >= req_c
+                {
+                    let can_reach_max = options.iter().any(|o| {
+                        o.param == max_opt_param
+                            && st.money.require(actor, o.min_money)
+                            && o.min_var_gt.is_none_or(|gv| {
+                                o.param > eval_var_operand(rule, st, gv, Some(actor))
+                            })
+                    });
+                    if can_reach_max {
+                        must_max = true;
+                    }
+                }
+            }
+            if (*allow_pass || is_intr) && !must_max {
+                out.push(VmAction::empty(ActionOp::Pass, actor));
+            }
+            for opt in options {
+                if must_max && opt.param < max_opt_param {
+                    continue;
+                }
+                if !st.money.require(actor, opt.min_money) {
+                    continue;
+                }
+                if let Some(gv) = opt.min_var_gt {
+                    if opt.param <= eval_var_operand(rule, st, gv, Some(actor)) {
+                        continue;
+                    }
+                }
+                let mut a = VmAction::empty(ActionOp::SelectOption, actor);
+                a.param = opt.param.clamp(-32000, 32000) as i16;
+                a.declared_shape = opt.param as u32;
+                a.declared_tier = opt.tier_tag;
+                a.macro_bucket = (opt.param.max(1) as u8).min(31);
+                out.push(a);
+            }
+            if out.is_empty() {
+                if *allow_pass || is_intr {
+                    out.push(VmAction::empty(ActionOp::Pass, actor));
+                } else {
+                    let mut a = VmAction::empty(ActionOp::SelectOption, actor);
+                    a.param = 1;
+                    a.declared_shape = 1;
+                    a.macro_bucket = 1;
+                    out.push(a);
+                }
+            }
+        }
+        &YieldDomain::BoardSite {
             target_box,
             site_filter,
             allow_pass,
@@ -561,6 +1197,136 @@ pub fn legal_actions_player_yield(
                 out.push(VmAction::empty(ActionOp::Pass, actor));
             }
         }
+        &YieldDomain::VpuSubsetCompare { allow_pass, .. } => {
+            let hz = zone_seat_private(actor) as usize;
+            generate_subset_actions(
+                rule,
+                actor,
+                &st.zone_counts[hz],
+                st.zone_totals[hz],
+                &st.eff_rank,
+                st.wild_mask,
+                Some(&st.mem_slots[MEM_ACTIVE_SUBSET]),
+                allow_pass,
+                out,
+            );
+            if st.locked_mask != 0 && (st.zone_presence[hz] & !st.locked_mask) != 0 {
+                out.retain(|a| {
+                    a.op == ActionOp::Pass
+                        || (0..(a.num_pairs as usize))
+                            .all(|i| (st.locked_mask & (1u128 << a.pairs[i].0)) == 0)
+                });
+            }
+            if out.is_empty() && st.mem_slots[MEM_ACTIVE_SUBSET].occupied {
+                out.push(VmAction::empty(ActionOp::Pass, actor));
+            }
+        }
+        &YieldDomain::VpuPartitionTurn { allow_quad_claim } => {
+            let hz = zone_seat_private(actor) as usize;
+            let hcounts = &st.zone_counts[hz];
+            if matches_any_partition(rule, hcounts, None, st.wild_mask) {
+                let mut a = VmAction::empty(ActionOp::DeclarePartition, actor);
+                a.param = 0;
+                a.macro_bucket = 31;
+                out.push(a);
+            }
+            if allow_quad_claim && st.source_cursor < st.source_end {
+                let mut pm = st.zone_presence[hz];
+                while pm != 0 {
+                    let tid = pm.trailing_zeros() as usize;
+                    if hcounts[tid] == 4 {
+                        let mut a = VmAction::empty(ActionOp::ExposeTuple, actor);
+                        a.param = 0;
+                        a.macro_bucket = 30;
+                        a.push_card(tid as u8, 4);
+                        out.push(a);
+                    }
+                    pm &= pm - 1;
+                }
+            }
+            let mut pm = st.zone_presence[hz];
+            while pm != 0 {
+                let tid = pm.trailing_zeros() as u8;
+                let mut a = VmAction::empty(ActionOp::TransferCards, actor);
+                a.macro_bucket = 1;
+                a.declared_key = rule.spec.cards[tid as usize].rank;
+                a.push_card(tid, 1);
+                out.push(a);
+                pm &= pm - 1;
+            }
+        }
+        &YieldDomain::VpuPartitionClaim {
+            chain_groups_mask,
+            chain_next_seat_only,
+            allow_triplet_claim,
+            allow_quad_claim,
+        } => {
+            let hcounts = &st.zone_counts[zone_seat_private(actor) as usize];
+            let card = st.interrupt_card_type;
+            out.push(VmAction::empty(ActionOp::Pass, actor));
+            if matches_any_partition(rule, hcounts, Some(card), st.wild_mask) {
+                let mut a = VmAction::empty(ActionOp::DeclarePartition, actor);
+                a.param = 1;
+                a.declared_tier = 3;
+                a.macro_bucket = 31;
+                a.push_card(card, 1);
+                out.push(a);
+            }
+            if allow_quad_claim && hcounts[card as usize] >= 3 && st.source_cursor < st.source_end {
+                let mut a = VmAction::empty(ActionOp::ExposeTuple, actor);
+                a.param = 3;
+                a.declared_tier = 2;
+                a.macro_bucket = 29;
+                a.push_card(card, 3);
+                out.push(a);
+            }
+            if allow_triplet_claim && hcounts[card as usize] >= 2 {
+                let mut a = VmAction::empty(ActionOp::ExposeTuple, actor);
+                a.param = 2;
+                a.declared_tier = 2;
+                a.macro_bucket = 28;
+                a.push_card(card, 2);
+                out.push(a);
+            }
+            let is_next = actor == next_unfinished_seat_public(st, st.interrupt_source_seat);
+            if (!chain_next_seat_only || is_next) && chain_groups_mask != 0 {
+                let cdef = &rule.spec.cards[card as usize];
+                if cdef.group >= 0
+                    && (cdef.group as u16) < 16
+                    && (chain_groups_mask & (1u16 << cdef.group)) != 0
+                {
+                    let sc = cdef.coords[0];
+                    if let Ok(g_idx) = rule.distinct_groups.binary_search(&cdef.group) {
+                        let gmap = &rule.group_coord_mask[g_idx];
+                        for (d1, d2) in [(-2i8, -1i8), (-1, 1), (1, 2)] {
+                            let (c1, c2) = (sc + d1, sc + d2);
+                            if c1 >= 1 && c2 >= 1 && (c1 as usize) < 32 && (c2 as usize) < 32 {
+                                let (m1, m2) = (gmap[c1 as usize], gmap[c2 as usize]);
+                                if m1 != 0 && m2 != 0 {
+                                    let (t1, t2) =
+                                        (m1.trailing_zeros() as usize, m2.trailing_zeros() as usize);
+                                    if hcounts[t1] >= 1 && hcounts[t2] >= 1 {
+                                        let mut a = VmAction::empty(ActionOp::ExposeTuple, actor);
+                                        a.param = 1;
+                                        a.declared_tier = 1;
+                                        a.macro_bucket = 27;
+                                        a.push_card(t1 as u8, 1);
+                                        a.push_card(t2 as u8, 1);
+                                        out.push(a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        &YieldDomain::VpuGroupTrickPlay { dominant_group } => {
+            crate::machine_trick::legal_actions_trick_follow(rule, st, dominant_group, out);
+        }
+        YieldDomain::VpuTargetedActive { .. } | YieldDomain::VpuTargetedResponse { .. } => {
+            crate::machine_targeted::legal_actions_targeted_loop(rule, st, out);
+        }
     }
 }
 
@@ -570,8 +1336,13 @@ fn apply_yield_domain(
     actor: u8,
     action: VmAction,
     domain: &YieldDomain,
-    ev_cards: &mut Vec<(u8, u8)>,
-) -> String {
+    mut ev_cards: Option<&mut Vec<(u8, u8)>>,
+) {
+    st.last_action_op = action.op;
+    st.last_action_actor = actor;
+    st.last_action_tier = action.declared_tier;
+    st.last_action_param = action.param;
+    let pub_all = st.public_mask_all();
     let val = if action.op == ActionOp::Pass {
         -1
     } else if action.declared_shape != 0 || action.param == 0 {
@@ -579,12 +1350,27 @@ fn apply_yield_domain(
     } else {
         action.param as i32
     };
-    match *domain {
-        YieldDomain::IntRange { out_var, .. } => {
+
+    match domain {
+        &YieldDomain::IntRange { out_var, .. } => {
             write_var_dest(rule, st, out_var, val, None, Some(actor));
-            format!("Seat {} YIELD_INT {}", actor, val)
         }
-        YieldDomain::BoardSite {
+        &YieldDomain::DiscreteOptions {
+            out_var,
+            out_tier_var,
+            ..
+        } => {
+            write_var_dest(rule, st, out_var, val, None, Some(actor));
+            if let Some(t_dst) = out_tier_var {
+                let tv = if action.op == ActionOp::Pass {
+                    0
+                } else {
+                    action.declared_tier as i32
+                };
+                write_var_dest(rule, st, t_dst, tv, None, Some(actor));
+            }
+        }
+        &YieldDomain::BoardSite {
             target_box,
             move_from_box,
             move_from_site,
@@ -605,15 +1391,236 @@ fn apply_yield_domain(
                         let kmask = resolve_vis_mask(st, vis, src_o, dst_o);
                         move_inst_direct_public(st, idx, dst_z, kmask);
                         st.instances[idx].site_id = val as u16;
-                        ev_cards.push((tid, 1));
+                        if let Some(ev) = ev_cards.as_deref_mut() {
+                            ev.push((tid, 1));
+                        }
                     }
                 }
             }
-            format!("Seat {} YIELD_SITE {}", actor, val)
+        }
+        &YieldDomain::VpuSubsetCompare {
+            allow_pass,
+            collect_staging_score,
+        } => {
+            if action.op == ActionOp::Pass {
+                if !allow_pass
+                    && st.mem_slots[MEM_ACTIVE_SUBSET].occupied
+                    && st.mem_slots[MEM_ACTIVE_SUBSET].card_count == 1
+                    && st.mem_slots[MEM_ACTIVE_SUBSET].tier == 0
+                {
+                    let target_key = st.mem_slots[MEM_ACTIVE_SUBSET].primary_key;
+                    let mut elim_mask = 0u128;
+                    for tid in 0..rule.num_types {
+                        if st.eff_rank[tid] > target_key {
+                            elim_mask |= 1u128 << tid;
+                        }
+                    }
+                    let hz = zone_seat_private(actor);
+                    for idx in 0..(st.num_cards as usize) {
+                        if st.instances[idx].zone_id == hz {
+                            st.instances[idx].public_feasible &= !elim_mask;
+                        }
+                    }
+                }
+                st.consecutive_passes = st.consecutive_passes.saturating_add(1);
+            } else {
+                let src = zone_seat_private(actor);
+                let mut lead_group = -1i16;
+                for i in 0..(action.num_pairs as usize) {
+                    let (tid, cnt) = action.pairs[i];
+                    if i == 0 {
+                        lead_group = rule.spec.cards[tid as usize].group;
+                    }
+                    if (st.reveal_emit_mask & (1u128 << tid)) != 0 {
+                        st.partition_known_mask[actor as usize] = pub_all;
+                    }
+                    if collect_staging_score {
+                        st.staging_score_acc +=
+                            (rule.spec.cards[tid as usize].score as i32) * (cnt as i32);
+                    }
+                    move_cards_by_type_public(st, src, ZONE_PUBLIC, tid, cnt, pub_all);
+                    if let Some(ev) = ev_cards.as_deref_mut() {
+                        ev.push((tid, cnt));
+                    }
+                }
+                st.emit_counts[actor as usize] = st.emit_counts[actor as usize].saturating_add(1);
+                st.mem_slots[MEM_ACTIVE_SUBSET] = MemPlaySlot {
+                    occupied: true,
+                    owner_seat: actor,
+                    tier: action.declared_tier,
+                    primary_key: action.declared_key,
+                    shape_sig: action.declared_shape,
+                    lead_group,
+                    card_count: action.total_cards,
+                    single_type_id: action.pairs[0].0,
+                };
+                st.consecutive_passes = 0;
+                st.opposite_tried = false;
+            }
+        }
+        &YieldDomain::VpuPartitionTurn { .. } => match action.op {
+            ActionOp::DeclarePartition => {}
+            ActionOp::ExposeTuple => {
+                let tid = action.pairs[0].0;
+                move_cards_by_type_public(
+                    st,
+                    zone_seat_private(actor),
+                    zone_seat_public(actor),
+                    tid,
+                    4,
+                    pub_all,
+                );
+                if let Some(ev) = ev_cards.as_deref_mut() {
+                    ev.push((tid, 4));
+                }
+            }
+            ActionOp::TransferCards => {
+                let tid = action.pairs[0].0;
+                move_cards_by_type_public(st, zone_seat_private(actor), ZONE_PUBLIC, tid, 1, pub_all);
+                if let Some(ev) = ev_cards.as_deref_mut() {
+                    ev.push((tid, 1));
+                }
+                st.mem_slots[MEM_LAST_SINGLE] = MemPlaySlot {
+                    occupied: true,
+                    owner_seat: actor,
+                    tier: 0,
+                    primary_key: rule.spec.cards[tid as usize].rank,
+                    shape_sig: 1,
+                    lead_group: rule.spec.cards[tid as usize].group,
+                    card_count: 1,
+                    single_type_id: tid,
+                };
+                st.interrupt_card_type = tid;
+            }
+            _ => {}
+        },
+        &YieldDomain::VpuPartitionClaim { .. } => {
+            let claimed_card = st.interrupt_card_type;
+            st.last_action_op = action.op;
+            st.last_action_actor = actor;
+            st.last_action_tier = action.declared_tier;
+            st.last_action_param = action.param;
+            match (action.op, action.param) {
+                (ActionOp::DeclarePartition, _) => {
+                    move_cards_by_type_public(
+                        st,
+                        ZONE_PUBLIC,
+                        zone_seat_public(actor),
+                        claimed_card,
+                        1,
+                        pub_all,
+                    );
+                }
+                (ActionOp::ExposeTuple, 3) => {
+                    move_cards_by_type_public(
+                        st,
+                        ZONE_PUBLIC,
+                        zone_seat_public(actor),
+                        claimed_card,
+                        1,
+                        pub_all,
+                    );
+                    move_cards_by_type_public(
+                        st,
+                        zone_seat_private(actor),
+                        zone_seat_public(actor),
+                        claimed_card,
+                        3,
+                        pub_all,
+                    );
+                }
+                (ActionOp::ExposeTuple, 2) => {
+                    move_cards_by_type_public(
+                        st,
+                        ZONE_PUBLIC,
+                        zone_seat_public(actor),
+                        claimed_card,
+                        1,
+                        pub_all,
+                    );
+                    move_cards_by_type_public(
+                        st,
+                        zone_seat_private(actor),
+                        zone_seat_public(actor),
+                        claimed_card,
+                        2,
+                        pub_all,
+                    );
+                }
+                (ActionOp::ExposeTuple, 1) => {
+                    move_cards_by_type_public(
+                        st,
+                        ZONE_PUBLIC,
+                        zone_seat_public(actor),
+                        claimed_card,
+                        1,
+                        pub_all,
+                    );
+                    for i in 0..(action.num_pairs as usize) {
+                        let (tid, cnt) = action.pairs[i];
+                        move_cards_by_type_public(
+                            st,
+                            zone_seat_private(actor),
+                            zone_seat_public(actor),
+                            tid,
+                            cnt,
+                            pub_all,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        &YieldDomain::VpuGroupTrickPlay { dominant_group } => {
+            crate::machine_trick::apply_vpu_group_trick_play(
+                rule,
+                st,
+                action,
+                dominant_group,
+                ev_cards,
+            );
+        }
+        &YieldDomain::VpuTargetedActive {
+            dying_rescue_tag,
+            bounty_draw_on_group1_elim,
+            wipe_pivot_on_group0_elim,
+            unit_stake,
+        } => {
+            crate::machine_targeted::step_targeted_loop(
+                rule,
+                st,
+                action,
+                0,
+                dying_rescue_tag,
+                bounty_draw_on_group1_elim,
+                wipe_pivot_on_group0_elim,
+                unit_stake,
+                ev_cards,
+            );
+        }
+        &YieldDomain::VpuTargetedResponse {
+            turn_draw_count,
+            dying_rescue_tag,
+            bounty_draw_on_group1_elim,
+            wipe_pivot_on_group0_elim,
+            unit_stake,
+        } => {
+            crate::machine_targeted::step_targeted_loop(
+                rule,
+                st,
+                action,
+                turn_draw_count,
+                dying_rescue_tag,
+                bounty_draw_on_group1_elim,
+                wipe_pivot_on_group0_elim,
+                unit_stake,
+                ev_cards,
+            );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn step_player_yield(
     rule: &CompiledRule,
     st: &mut VmState,
@@ -622,24 +1629,22 @@ pub fn step_player_yield(
     domain: &YieldDomain,
     next_pc: u8,
     alt_pc: u8,
-    ev_cards: &mut Vec<(u8, u8)>,
-) -> String {
+    ev_cards: Option<&mut Vec<(u8, u8)>>,
+) {
     let actor = action.actor;
     match schedule {
         YieldSchedule::Single(_) => {
-            let summary = apply_yield_domain(rule, st, actor, action, domain, ev_cards);
+            apply_yield_domain(rule, st, actor, action, domain, ev_cards);
             enter_block_public(rule, st, next_pc);
-            summary
         }
         YieldSchedule::SimultaneousAll => {
-            let summary = apply_yield_domain(rule, st, actor, action, domain, ev_cards);
+            apply_yield_domain(rule, st, actor, action, domain, ev_cards);
             st.barrier_pending_mask &= !(1u16 << actor);
             if st.barrier_pending_mask == 0 {
                 enter_block_public(rule, st, next_pc);
             } else {
                 st.current_seat = st.barrier_pending_mask.trailing_zeros() as u8;
             }
-            summary
         }
         YieldSchedule::PriorityInterrupt {
             origin_seat,
@@ -659,16 +1664,16 @@ pub fn step_player_yield(
             }
             if st.interrupt_pending_mask != 0 {
                 st.current_seat = st.interrupt_pending_mask.trailing_zeros() as u8;
-                format!("Seat {} INTERRUPT_POLL", actor)
             } else if st.interrupt_best_prio == 0 {
+                st.pending_mode = PendingMode::Sequential;
                 enter_block_public(rule, st, alt_pc);
-                "INTERRUPT_ALL_PASS".into()
             } else {
                 let win_act = st.interrupt_best_action;
                 let winner = win_act.actor;
                 let saved_actor = st.interrupt_source_seat;
+                st.pending_mode = PendingMode::Sequential;
                 st.current_seat = winner;
-                let summary = apply_yield_domain(rule, st, winner, win_act, domain, ev_cards);
+                apply_yield_domain(rule, st, winner, win_act, domain, ev_cards);
                 if let Some(ret_lbl) = push_return_block {
                     let ret_pc = rule
                         .spec
@@ -688,7 +1693,6 @@ pub fn step_player_yield(
                     }
                 }
                 enter_block_public(rule, st, next_pc);
-                summary
             }
         }
     }

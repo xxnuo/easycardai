@@ -128,6 +128,7 @@ pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmSt
                 back_group: cdef.back_group,
                 order_idx: (*cur & 0xFF) as u8,
                 known_mask: kmask,
+                site_id: *cur as u16,
                 public_feasible: feas,
             };
             add_histogram(st, zone, tid, 1);
@@ -201,6 +202,7 @@ pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmSt
             st.instances[inst_idx] = CardInst {
                 type_id: tid, zone_id: hz, back_group: cdef.back_group,
                 order_idx: (inst_idx & 0xFF) as u8, known_mask: 1u16 << s,
+                site_id: inst_idx as u16,
                 public_feasible: rule.back_domain_masks[(cdef.back_group as usize).min(15)],
             };
             add_histogram(&mut st, hz, tid, 1);
@@ -222,6 +224,7 @@ pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmSt
         st.instances[inst_idx] = CardInst {
             type_id: tid, zone_id: ZONE_AUX1, back_group: cdef.back_group,
             order_idx: (inst_idx & 0xFF) as u8, known_mask: 0,
+            site_id: inst_idx as u16,
             public_feasible: rule.back_domain_masks[(cdef.back_group as usize).min(15)],
         };
         add_histogram(&mut st, ZONE_AUX1, tid, 1);
@@ -236,6 +239,7 @@ pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmSt
         st.instances[inst_idx] = CardInst {
             type_id: tid, zone_id: ZONE_SOURCE, back_group: cdef.back_group,
             order_idx: (inst_idx & 0xFF) as u8, known_mask: 0,
+            site_id: inst_idx as u16,
             public_feasible: rule.back_domain_masks[(cdef.back_group as usize).min(15)],
         };
         add_histogram(&mut st, ZONE_SOURCE, tid, 1);

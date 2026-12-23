@@ -353,7 +353,7 @@ export const Zone = {
       "initialActor",
       "priorOrder",
     ]);
-    assertInt("Zone.setup", "perSeat", opts.perSeat, 1, 384);
+    assertInt("Zone.setup", "perSeat", opts.perSeat, 0, 384);
     const aux0 = opts.aux0Cards ?? 0;
     const aux1 = opts.aux1Cards ?? 0;
     const tail = opts.sourceTailReserve ?? 0;
@@ -722,7 +722,60 @@ export type GuardCond =
       };
     }
   | { readonly RegAtLeast: { readonly reg: number; readonly min_val: number } }
-  | { readonly SeatVarAtLeast: { readonly seat: SeatRef; readonly reg: number; readonly min_val: number } };
+  | { readonly SeatVarAtLeast: { readonly seat: SeatRef; readonly reg: number; readonly min_val: number } }
+  | { readonly CmpVars: { readonly op: CmpOp; readonly lhs: VarOperand; readonly rhs: VarOperand } }
+  | { readonly BoxSiteOccupied: { readonly box_addr: BoxAddr; readonly site: VarOperand } };
+
+export type CmpOp = "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge";
+export type AluBinOp = "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Min" | "Max" | "BitAnd" | "BitOr" | "CmpEq" | "CmpGt" | "CmpGe";
+export type ReduceMode = "Sum" | "Max" | "Min" | "CountNonZero" | "ArgMaxSeat";
+
+export type VarOperand =
+  | { readonly Const: number }
+  | { readonly GlobalVar: number }
+  | { readonly SeatVar: { readonly seat: SeatRef; readonly reg: number } }
+  | { readonly MoneyBalance: SeatRef }
+  | "MoneyPot"
+  | { readonly BoxCount: BoxAddr }
+  | "NumSeats"
+  | { readonly SeatIndex: SeatRef }
+  | "FrameDepth";
+
+export const Op = {
+  const(v: number): VarOperand { return { Const: v }; },
+  global(r: number): VarOperand { return { GlobalVar: r }; },
+  seat(seat: SeatRef, reg: number): VarOperand { return { SeatVar: { seat, reg } }; },
+  balance(seat: SeatRef): VarOperand { return { MoneyBalance: seat }; },
+  pot(): VarOperand { return "MoneyPot"; },
+  boxCount(addr: BoxAddr): VarOperand { return { BoxCount: addr }; },
+  numSeats(): VarOperand { return "NumSeats"; },
+  seatIndex(seat: SeatRef): VarOperand { return { SeatIndex: seat }; },
+  frameDepth(): VarOperand { return "FrameDepth"; },
+} as const;
+
+export type VarDest =
+  | { readonly GlobalVar: number }
+  | { readonly SeatVar: { readonly target: SeatTarget; readonly reg: number } };
+
+export const Dest = {
+  global(r: number): VarDest { return { GlobalVar: r }; },
+  seat(target: SeatTarget, reg: number): VarDest { return { SeatVar: { target, reg } }; },
+} as const;
+
+export type SiteSel =
+  | "Any"
+  | "Top"
+  | "Bottom"
+  | { readonly Exact: number }
+  | { readonly FromVar: number };
+
+export const Site = {
+  any(): SiteSel { return "Any"; },
+  top(): SiteSel { return "Top"; },
+  bottom(): SiteSel { return "Bottom"; },
+  exact(idx: number): SiteSel { return { Exact: idx }; },
+  fromVar(reg: number): SiteSel { return { FromVar: reg }; },
+} as const;
 
 export const Guard = {
   priorOrderMinLen(minLen: number): GuardCond {
@@ -749,6 +802,12 @@ export const Guard = {
   seatVarAtLeast(seat: SeatRef, reg: number, minVal: number): GuardCond {
     assertInt("Guard.seatVarAtLeast", "reg", reg, 0, 7);
     return { SeatVarAtLeast: { seat, reg, min_val: minVal } };
+  },
+  cmpVars(op: CmpOp, lhs: VarOperand, rhs: VarOperand): GuardCond {
+    return { CmpVars: { op, lhs, rhs } };
+  },
+  boxSiteOccupied(boxAddr: BoxAddr, site: VarOperand): GuardCond {
+    return { BoxSiteOccupied: { box_addr: boxAddr, site } };
   },
 } as const;
 
@@ -825,13 +884,36 @@ export type KeeperMicroOp =
       readonly MoveBox: {
         readonly from_box: BoxAddr;
         readonly to_box: BoxAddr;
+        readonly from_site?: SiteSel;
+        readonly to_site?: SiteSel;
         readonly ring_offset: number | null;
         readonly max_items: CountSource | null;
         readonly vis: BoxVisSpec;
         readonly set_group_reg_from_last: number | null;
         readonly set_pivot_to: SeatRef | null;
       };
-    };
+    }
+  | { readonly AluCompute: { readonly dst: VarDest; readonly op: AluBinOp; readonly lhs: VarOperand; readonly rhs: VarOperand; readonly vis?: BoxVisSpec } }
+  | { readonly ReduceSeats: { readonly dst: VarDest; readonly reg: number; readonly mode: ReduceMode; readonly filter_nonzero_reg?: number | null } }
+  | { readonly TransferMoneyVar: { readonly from_seat?: SeatRef | null; readonly to_seat?: SeatRef | null; readonly amount: VarOperand } }
+  | { readonly QueryBestPattern: { readonly box_a: BoxAddr; readonly box_b?: BoxAddr | null; readonly out_score_var: VarDest } }
+  | { readonly QuerySitePiece: { readonly box_addr: BoxAddr; readonly site: VarOperand; readonly out_type_var?: VarDest | null; readonly out_rank_var?: VarDest | null } }
+  | { readonly SetCurrentSeat: { readonly seat: SeatRef; readonly step_offset?: number } }
+  | { readonly SetTerminal: { readonly winning_group_var?: VarOperand | null } };
+
+export type YieldSchedule =
+  | { readonly Single: SeatRef }
+  | "SimultaneousAll"
+  | { readonly PriorityInterrupt: { readonly origin_seat: SeatRef; readonly on_all_pass_block: string; readonly push_return_block?: string | null } };
+
+export type SiteFilter =
+  | "EmptyOnly"
+  | "OccupiedOnly"
+  | { readonly AdjacentAlongEdges: { readonly box_decl_slot: number; readonly per_seat?: boolean; readonly from_site_var: VarOperand; readonly allow_occupied?: boolean } };
+
+export type YieldDomain =
+  | { readonly IntRange: { readonly min_val: VarOperand; readonly max_val: VarOperand; readonly step_unit?: number; readonly allow_pass?: boolean; readonly out_var: VarDest } }
+  | { readonly BoardSite: { readonly target_box: BoxAddr; readonly site_filter: SiteFilter; readonly move_from_box?: BoxAddr | null; readonly move_from_site?: SiteSel; readonly allow_pass?: boolean; readonly out_site_var: VarDest; readonly vis?: BoxVisSpec } };
 
 export type RandomMicroOp =
   | { readonly ShuffleBox: { readonly target_box: BoxAddr } }
@@ -995,7 +1077,10 @@ export type BlockKind =
         readonly record_to_seat_mask_var: number | null;
         readonly next_block: string;
       };
-    };
+    }
+  | { readonly CallSub: { readonly target_block: string; readonly return_block: string; readonly restore_actor?: boolean } }
+  | { readonly RetSub: { readonly fallback_block?: string } }
+  | { readonly PlayerYield: { readonly schedule: YieldSchedule; readonly domain: YieldDomain; readonly next_block: string } };
 
 export type SecretAssignMode =
   | {
@@ -1437,6 +1522,18 @@ export const Block = {
         },
       },
     };
+  },
+
+  callSub(id: string, opts: { readonly targetBlock: string; readonly returnBlock: string; readonly restoreActor?: boolean }): BlockSpec {
+    return { id, kind: { CallSub: { target_block: opts.targetBlock, return_block: opts.returnBlock, restore_actor: opts.restoreActor ?? false } } };
+  },
+
+  retSub(id: string, opts: { readonly fallbackBlock?: string } = {}): BlockSpec {
+    return { id, kind: { RetSub: { fallback_block: opts.fallbackBlock ?? "" } } };
+  },
+
+  playerYield(id: string, opts: { readonly schedule: YieldSchedule; readonly domain: YieldDomain; readonly nextBlock: string }): BlockSpec {
+    return { id, kind: { PlayerYield: { schedule: opts.schedule, domain: opts.domain, next_block: opts.nextBlock } } };
   },
 } as const;
 

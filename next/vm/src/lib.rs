@@ -1,5 +1,6 @@
-//! `unigame-vm` v0.7: Pure Zero-Game-Prior Universal Imperfect-Information Game Virtual Machine
-//! built on 5 computer-science primitives (`Piece`, `Box`, `Var & Escrow`, `Matcher`, `Automaton`),
+//! `unigame-vm` v0.8: Pure Zero-Game-Prior Universal Imperfect-Information Game Virtual Machine
+//! built on 5 computer-science primitives (`Piece`, `Box` with `site_id` & graph edges, `Var & Money` with `ALU`,
+//! `Matcher`, and `Automaton` with 4-frame `FrameStack` & Multi-Domain `PlayerYield`),
 //! an external TypeScript standard library (`stdlib/*.ts`), and a `|V| = 1024` Pure-Integer Model Tokenizer.
 
 pub mod compiler;
@@ -7,6 +8,7 @@ pub mod gpu_wgpu;
 pub mod ir;
 pub mod machine;
 pub mod machine_automaton;
+pub mod machine_isa;
 pub mod machine_targeted;
 pub mod machine_trick;
 pub mod money;
@@ -582,6 +584,29 @@ mod tests {
                     if let Some(nt) = id_map.get(then_block) { *then_block = nt.clone(); }
                     if let Some(ne) = id_map.get(else_block) { *else_block = ne.clone(); }
                 }
+                BlockKind::CallSub { target_block, return_block, .. } => {
+                    if let Some(nt) = id_map.get(target_block) { *target_block = nt.clone(); }
+                    if let Some(nr) = id_map.get(return_block) { *return_block = nr.clone(); }
+                }
+                BlockKind::RetSub { fallback_block } => {
+                    if let Some(nf) = id_map.get(fallback_block) { *fallback_block = nf.clone(); }
+                }
+                BlockKind::PlayerYield { schedule, next_block, .. } => {
+                    if let Some(nx) = id_map.get(next_block) { *next_block = nx.clone(); }
+                    if let crate::ir::YieldSchedule::PriorityInterrupt {
+                        on_all_pass_block,
+                        push_return_block,
+                        ..
+                    } = schedule
+                    {
+                        if let Some(na) = id_map.get(on_all_pass_block) {
+                            *on_all_pass_block = na.clone();
+                        }
+                        if let Some(Some(nr)) = push_return_block.as_ref().map(|r| id_map.get(r)) {
+                            *push_return_block = Some(nr.clone());
+                        }
+                    }
+                }
                 BlockKind::SequentialTransferCard { next_block, .. }
                 | BlockKind::SimultaneousRotateCards { next_block, .. }
                 | BlockKind::SequentialAuction { next_block, .. }
@@ -1122,6 +1147,134 @@ mod tests {
             assert!(fin.verify_conservation(&grid_rule.expected_type_counts));
             let net_sum: i64 = fin.money.net_delta[..4].iter().sum();
             assert_eq!(net_sum + fin.money.rake_collected, 0);
+        }
+    }
+
+    #[test]
+    fn test_v08_nlh_call_ret_betting_and_pure_alu_all_in_side_pots() {
+        use crate::machine::enter_block_public;
+        use crate::tokenizer::{encode_episode_observation, SymmetryPermuter, TOK_FRAME_DEPTH_TAG, VOCAB_SIZE};
+
+        let rule = CompiledRule::compile(load_external_game_spec("texas_holdem_nlh_52")).unwrap();
+        let st0 = new_episode(&rule, 42);
+        // Pre-Flop SB=10, BB=20 posted automatically, then `CALL @bet_street_entry` pushed FrameStack[0]!
+        assert_eq!(st0.frame_depth, 1);
+        assert_eq!(st0.money.pot, 30);
+        assert_eq!(st0.seat_regs[1][0], 10);
+        assert_eq!(st0.seat_regs[2][0], 20);
+
+        let perm = SymmetryPermuter::from_seed(&rule, 808, true);
+        let mut acts = Vec::new();
+        legal_actions(&rule, &st0, &mut acts);
+        assert!(!acts.is_empty());
+        let enc = encode_episode_observation(&rule, &st0, &[], &acts, Some(0), &perm, Some(2048));
+        assert!(enc.sequence_tokens.iter().all(|&t| t < VOCAB_SIZE));
+        assert!(enc.sequence_tokens.contains(&TOK_FRAME_DEPTH_TAG));
+
+        // Verify pure-ALU 3-player unequal All-In water-level main/side-pot + uncalled overbet refund (ZERO kernel Escrow!)
+        let mut st_pot = new_episode(&rule, 100);
+        let commits = [100i64, 500, 1000];
+        let scores = [9000i32, 5000, 1000];
+        st_pot.money.pot = 1600;
+        for s in 0..3 {
+            st_pot.money.entry_cap[s] = commits[s];
+            st_pot.money.balance[s] = 0;
+            st_pot.money.net_delta[s] = -commits[s];
+            st_pot.seat_regs[s][0] = commits[s] as i32; // sCommitted
+            st_pot.seat_regs[s][1] = 1; // sActive
+            st_pot.seat_regs[s][2] = scores[s]; // sScore
+        }
+        let settle_pc = rule.spec.blocks.iter().position(|b| b.id == "settle_pots_cp_0").unwrap() as u8;
+        enter_block_public(&rule, &mut st_pot, settle_pc);
+        assert!(st_pot.is_terminal());
+        assert_eq!(st_pot.money.pot, 0);
+        assert_eq!(st_pot.money.balance[0], 300); // 100*3 main pot
+        assert_eq!(st_pot.money.balance[1], 800); // (500-100)*2 side pot
+        assert_eq!(st_pot.money.balance[2], 500); // (1000-500)*1 uncalled overbet refund
+        assert_eq!(st_pot.money.net_delta[0] + st_pot.money.net_delta[1] + st_pot.money.net_delta[2], 0);
+
+        let mut scratch = Vec::new();
+        for ep in 0..48u64 {
+            let s = new_episode(&rule, 92000 + ep);
+            let mut rng = FastRng::from_seed(93000 + ep);
+            let (steps, fin) = rollout_to_end(&rule, s, &mut rng, &mut scratch);
+            assert!(steps > 0 && fin.is_terminal());
+            assert_eq!(fin.money.pot, 0);
+            assert_eq!(fin.frame_depth, 0);
+            assert!(fin.verify_conservation(&rule.expected_type_counts));
+            assert_eq!(fin.money.net_delta[..3].iter().sum::<i64>() + fin.money.rake_collected, 0);
+        }
+    }
+
+    #[test]
+    fn test_v08_board_graph_site_id_edges_bottom_draw_and_priority_interrupt_framestack() {
+        use crate::state::{zone_seat_private, ActionOp, CardInst, ZONE_PUBLIC, ZONE_SOURCE};
+
+        // `CardInst.site_id: u16` occupies existing repr(C) padding -> +0 bytes!
+        assert_eq!(std::mem::size_of::<CardInst>(), 32);
+
+        let rule = CompiledRule::compile(load_external_game_spec("board_graph_tactics_16")).unwrap();
+        let n_cards = rule.total_cards as usize;
+        assert!(rule.spec.blocks.iter().all(|b| matches!(
+            b.kind,
+            BlockKind::GuardJump { .. }
+                | BlockKind::KeeperOp { .. }
+                | BlockKind::RandomOp { .. }
+                | BlockKind::PlayerSelect { .. }
+                | BlockKind::PlayerYield { .. }
+                | BlockKind::CallSub { .. }
+                | BlockKind::RetSub { .. }
+        )));
+
+        let act_val = |a: &crate::state::VmAction| -> i32 {
+            if a.declared_shape != 0 || a.param == 0 { a.declared_shape as i32 } else { a.param as i32 }
+        };
+        let mut st = new_episode(&rule, 77);
+        let mut acts = Vec::new();
+        legal_actions(&rule, &st, &mut acts);
+        assert_eq!(acts.len(), 16);
+        let pick5 = *acts.iter().find(|a| act_val(a) == 5).unwrap();
+        let _ = step(&rule, &mut st, pick5);
+        assert!(st.seat_regs[0][0] > 0);
+        assert!(st.instances[..n_cards].iter().any(|c| c.zone_id == ZONE_PUBLIC && c.site_id == 5));
+
+        let src_ids: Vec<usize> = (0..n_cards).filter(|&i| st.instances[i].zone_id == ZONE_SOURCE).collect();
+        let (top_src, bot_src) = (*src_ids.first().unwrap(), *src_ids.last().unwrap());
+        assert_ne!(top_src, bot_src);
+
+        // PriorityInterrupt: Seat 0 passes, Seat 1 preempts -> pushes `post_interrupt` onto FrameStack & draws Source[Bottom]!
+        for _ in 0..2 {
+            legal_actions(&rule, &st, &mut acts);
+            let chosen = if st.current_seat == 0 {
+                *acts.iter().find(|a| a.op == ActionOp::Pass).unwrap()
+            } else {
+                *acts.iter().find(|a| a.op != ActionOp::Pass).unwrap()
+            };
+            let _ = step(&rule, &mut st, chosen);
+        }
+        assert_eq!(st.frame_depth, 1);
+        assert_eq!(st.instances[top_src].zone_id, ZONE_SOURCE);
+        assert_eq!(st.instances[bot_src].zone_id, zone_seat_private(1));
+
+        // AdjacentAlongEdges from site 5 on 4x4 + X-diagonal [5,10] -> {1, 4, 6, 9, 10}
+        legal_actions(&rule, &st, &mut acts);
+        let mut adj: Vec<i32> = acts.iter().map(act_val).collect();
+        adj.sort();
+        assert_eq!(adj, vec![1, 4, 6, 9, 10]);
+        let pick10 = *acts.iter().find(|a| act_val(a) == 10).unwrap();
+        let _ = step(&rule, &mut st, pick10);
+        assert_eq!(st.frame_depth, 0);
+        assert!(!st.instances[..n_cards].iter().any(|c| c.zone_id == ZONE_PUBLIC && c.site_id == 5));
+        assert!(st.instances[..n_cards].iter().any(|c| c.zone_id == ZONE_PUBLIC && c.site_id == 10));
+
+        let mut scratch = Vec::new();
+        for ep in 0..32u64 {
+            let s = new_episode(&rule, 94000 + ep);
+            let mut rng = FastRng::from_seed(95000 + ep);
+            let (steps, fin) = rollout_to_end(&rule, s, &mut rng, &mut scratch);
+            assert!(steps > 0 && fin.is_terminal() && fin.frame_depth == 0);
+            assert!(fin.verify_conservation(&rule.expected_type_counts));
+            assert_eq!(fin.money.net_delta[..2].iter().sum::<i64>() + fin.money.rake_collected, 0);
         }
     }
 }

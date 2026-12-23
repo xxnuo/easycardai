@@ -62,6 +62,8 @@ pub struct CardInst {
     pub order_idx: u8,
     /// FOSG observer bitmask: bit `i` == 1 iff seat `i` knows exact `type_id`.
     pub known_mask: u16,
+    /// Physical site/slot index (`0..sites`) inside `zone_id` (board coordinate or ordered stack slot; sits in free `#[repr(C)]` padding!).
+    pub site_id: u16,
     /// Belief-SG public deductive feasibility mask over card types `0..MAX_TYPES`.
     pub public_feasible: u128,
 }
@@ -74,6 +76,7 @@ impl Default for CardInst {
             back_group: 0,
             order_idx: 0,
             known_mask: 0,
+            site_id: 0,
             public_feasible: 0,
         }
     }
@@ -114,6 +117,17 @@ pub enum ActionOp {
 }
 
 pub const MAX_SEAT_REGS: usize = 8;
+pub const MAX_CALL_FRAMES: usize = 4;
+
+/// Fixed 4-byte subroutine / interrupt return frame (`FrameStack[0..4]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallFrame {
+    pub return_pc: u8,
+    pub saved_actor: u8,
+    pub restore_actor: bool,
+    pub pad: u8,
+}
 
 /// Generic stack frame for bounded response, counter, rescue, draft & end-turn discard prompts.
 #[repr(C)]
@@ -227,6 +241,8 @@ pub struct VmState {
     pub seat_masks: [u128; MAX_SEATS],
     pub box_vis_exist: [u16; MAX_ZONES],
     pub box_vis_identity: [u16; MAX_ZONES],
+    pub box_sites: [u16; MAX_ZONES],
+    pub box_ordered: [bool; MAX_ZONES],
 
     // 4. Seat Partition & Completion State
     pub num_seats: u8,
@@ -292,6 +308,10 @@ pub struct VmState {
     pub resp_stack: [ResponseFrame; 3],
     pub last_flip_card: i16,
 
+    // Universal 4-level fixed Call / Interrupt Return Stack (`FrameStack[0..4]`)
+    pub frame_depth: u8,
+    pub frame_stack: [CallFrame; MAX_CALL_FRAMES],
+
     pub step_count: u16,
     pub winning_group: i8,
 }
@@ -321,6 +341,8 @@ impl VmState {
             seat_masks: [0; MAX_SEATS],
             box_vis_exist: [0xFFFF; MAX_ZONES],
             box_vis_identity: [0xFFFF; MAX_ZONES],
+            box_sites: [1; MAX_ZONES],
+            box_ordered: [false; MAX_ZONES],
             num_seats: 0,
             active_mask: 0,
             finished_mask: 0,
@@ -368,6 +390,8 @@ impl VmState {
             resp_depth: 0,
             resp_stack: [ResponseFrame::default(); 3],
             last_flip_card: -1,
+            frame_depth: 0,
+            frame_stack: [CallFrame::default(); MAX_CALL_FRAMES],
             step_count: 0,
             winning_group: -1,
         }

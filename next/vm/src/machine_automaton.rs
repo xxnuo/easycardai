@@ -83,6 +83,9 @@ pub fn init_boxes_and_vars(rule: &CompiledRule, st: &mut VmState) {
     st.seat_masks = [0; MAX_SEATS];
     st.box_vis_exist = [pub_all; MAX_ZONES];
     st.box_vis_identity = [pub_all; MAX_ZONES];
+    st.box_sites = [1; MAX_ZONES];
+    st.box_ordered = [false; MAX_ZONES];
+    st.box_ordered[ZONE_SOURCE as usize] = true;
 
     st.box_vis_identity[ZONE_SOURCE as usize] = 0;
     st.box_vis_identity[ZONE_AUX0 as usize] = 0;
@@ -100,11 +103,15 @@ pub fn init_boxes_and_vars(rule: &CompiledRule, st: &mut VmState) {
                 let z = zone_seat_box(b.slot, s) as usize;
                 st.box_vis_exist[z] = resolve_vis_mask(st, b.vis_exist, Some(s), Some(s));
                 st.box_vis_identity[z] = resolve_vis_mask(st, b.vis_identity, Some(s), Some(s));
+                st.box_sites[z] = b.sites.max(1);
+                st.box_ordered[z] = b.ordered;
             }
         } else {
             let z = zone_global_box(b.slot) as usize;
             st.box_vis_exist[z] = resolve_vis_mask(st, b.vis_exist, None, None);
             st.box_vis_identity[z] = resolve_vis_mask(st, b.vis_identity, None, None);
+            st.box_sites[z] = b.sites.max(1);
+            st.box_ordered[z] = b.ordered;
         }
     }
 
@@ -223,6 +230,8 @@ pub fn exec_keeper_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicroOp)
         KeeperMicroOp::MoveBox {
             from_box,
             to_box,
+            from_site,
+            to_site,
             ring_offset,
             max_items,
             vis,
@@ -269,17 +278,20 @@ pub fn exec_keeper_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicroOp)
                     .unwrap_or(MAX_CARDS);
                 let mut taken = 0usize;
                 let mut last_tid: Option<u8> = None;
-                for idx in 0..(st.num_cards as usize) {
-                    if taken >= cap {
+                while taken < cap {
+                    let Some(idx) = crate::machine_isa::pick_inst_in_zone(st, src_z, from_site) else {
                         break;
+                    };
+                    let dst_site = crate::machine_isa::compute_dst_site_id(st, dst_z, to_site);
+                    last_tid = Some(st.instances[idx].type_id);
+                    if src_z == ZONE_SOURCE && idx == (st.source_cursor as usize) {
+                        st.source_cursor = st.source_cursor.saturating_add(1);
                     }
-                    if st.instances[idx].zone_id == src_z {
-                        last_tid = Some(st.instances[idx].type_id);
-                        if src_z == ZONE_SOURCE && idx == (st.source_cursor as usize) {
-                            st.source_cursor = st.source_cursor.saturating_add(1);
-                        }
-                        move_inst_direct_public(st, idx, dst_z, kmask);
-                        taken += 1;
+                    move_inst_direct_public(st, idx, dst_z, kmask);
+                    st.instances[idx].site_id = dst_site;
+                    taken += 1;
+                    if src_z == dst_z {
+                        break;
                     }
                 }
                 if let (Some(greg), Some(ltid)) = (set_group_reg_from_last, last_tid) {
@@ -298,6 +310,7 @@ pub fn exec_keeper_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicroOp)
                 st.current_seat = p;
             }
         }
+        _ => crate::machine_isa::exec_keeper_v08_op(rule, st, op),
     }
 }
 

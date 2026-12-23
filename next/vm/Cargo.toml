@@ -1,8 +1,8 @@
 [package]
 name = "unigame-vm"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
-description = "Zero-prior universal imperfect-information game VM (unigame-vm) built on permissioned Boxes, Scoped Vars/Escrow, 128-bit Matchers, and Keeper/Random/Player Automaton with |V|=1024 pure-integer tokenizer"
+description = "Zero-prior universal imperfect-information game VM (unigame-vm v0.8) with permissioned Boxes (site_id & graph edges), Scoped Vars & ALU, 4-frame Call/Interrupt Stack, Multi-Domain Player Yield, and |V|=1024 pure-integer tokenizer"
 
 [[bin]]
 name = "unigame-vm"

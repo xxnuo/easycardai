@@ -2,10 +2,10 @@
 //!
 //! Built strictly on 5 universal computer-science primitives with ZERO game-specific priors:
 //! 1. `Piece` (`CardDef`, `WildSelector`, `RankRemap`, `GroupRemap`): Conserved discrete item attribute table.
-//! 2. `Box` (`BoxDecl`, `BoxAddr`, `BoxVisSpec`, `SetupSpec`): Permissioned multi-site/bag containers & FOSG visibility.
-//! 3. `Var & Escrow` (`MoneyRuleSpec`, `regs`, `seat_regs`, `MaskVar`): Permissioned variables, `carry` state & zero-sum ledger.
+//! 2. `Box` (`BoxDecl`, `BoxAddr`, `BoxVisSpec`, `SiteSel`): Permissioned indexed/graph containers & FOSG visibility.
+//! 3. `Var & Money` (`MoneyRuleSpec`, `regs`, `seat_regs`, `ALU`): Permissioned variables, `carry` state & zero-sum ledger.
 //! 4. `Matcher` (`ItemSelector`, `SubsetPatternSpec`, `PartitionPatternSpec`): 128-bit hardware subset & partition selectors.
-//! 5. `Automaton` (`BlockSpec` with `KeeperOp`, `RandomOp`, `PlayerSelect`, `GuardJump`): Statically bounded 3-role state machine.
+//! 5. `Automaton` (`BlockSpec` with `FrameStack`, `KeeperOp`, `RandomOp`, `PlayerYield`, `GuardJump`): 3-role state machine.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +17,7 @@ pub const MAX_ZONES: usize = 40;
 pub const MAX_SEATS: usize = 10;
 pub const MAX_MEM_SLOTS: usize = 8;
 pub const MAX_REGS: usize = 16;
-pub const MAX_BLOCKS: usize = 48;
+pub const MAX_BLOCKS: usize = 128;
 
 fn default_max_steps() -> u16 {
     600
@@ -164,6 +164,10 @@ pub enum BoxVisSpec {
     SeatMask(u16),
 }
 
+fn default_one_u16() -> u16 {
+    1
+}
+
 /// User-declared container (`Box`) with site count, ordering, graph adjacency edges, and dual visibility masks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -171,8 +175,8 @@ pub struct BoxDecl {
     pub slot: u8,
     #[serde(default)]
     pub per_seat: bool,
-    #[serde(default = "default_one_u8")]
-    pub sites: u8,
+    #[serde(default = "default_one_u16")]
+    pub sites: u16,
     #[serde(default)]
     pub ordered: bool,
     #[serde(default)]
@@ -180,7 +184,7 @@ pub struct BoxDecl {
     #[serde(default)]
     pub vis_identity: BoxVisSpec,
     #[serde(default)]
-    pub edges: Vec<(u8, u8)>,
+    pub edges: Vec<(u16, u16)>,
 }
 
 /// Addressable container (`Box`) reference — either a global box (`0..10`) or a per-seat box slot (`0..=2`).
@@ -348,6 +352,81 @@ pub enum GuardCond {
         reg: u8,
         min_val: i32,
     },
+    /// Universal CPU-style comparison between any two scalar/variable/box/money operands.
+    CmpVars {
+        op: CmpOp,
+        lhs: VarOperand,
+        rhs: VarOperand,
+    },
+    /// True iff `box_addr` currently has an item occupying physical `site_id == eval(site)`.
+    BoxSiteOccupied {
+        box_addr: BoxAddr,
+        site: VarOperand,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VarOperand {
+    Const(i32),
+    GlobalVar(u8),
+    SeatVar { seat: SeatRef, reg: u8 },
+    MoneyBalance(SeatRef),
+    MoneyPot,
+    BoxCount(BoxAddr),
+    NumSeats,
+    SeatIndex(SeatRef),
+    FrameDepth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VarDest {
+    GlobalVar(u8),
+    SeatVar { target: SeatTarget, reg: u8 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AluBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Min,
+    Max,
+    BitAnd,
+    BitOr,
+    CmpEq,
+    CmpGt,
+    CmpGe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReduceMode {
+    Sum,
+    Max,
+    Min,
+    CountNonZero,
+    ArgMaxSeat,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SiteSel {
+    #[default]
+    Any,
+    Top,
+    Bottom,
+    Exact(u16),
+    FromVar(u8),
 }
 
 /// Filter selecting legal cards from a seat's private `Zone` in `SequentialTransferCard`.
@@ -666,6 +745,27 @@ pub enum BlockKind {
         record_to_seat_mask_var: Option<u8>,
         next_block: String,
     },
+
+    /// Pushes `(return_block, current_seat, restore_actor)` onto 4-frame `FrameStack` and jumps to `target_block`.
+    CallSub {
+        target_block: String,
+        return_block: String,
+        #[serde(default)]
+        restore_actor: bool,
+    },
+
+    /// Pops top frame from `FrameStack` and resumes at `return_pc` (or `fallback_block` / `HALT` if depth == 0).
+    RetSub {
+        #[serde(default)]
+        fallback_block: String,
+    },
+
+    /// Multi-domain `player` input (`IntRange` or `BoardSite`) with `Single`, `SimultaneousAll`, or `PriorityInterrupt` scheduling.
+    PlayerYield {
+        schedule: YieldSchedule,
+        domain: YieldDomain,
+        next_block: String,
+    },
 }
 
 /// Dynamic quantity bound (`Fixed(k)`, `GlobalVar(reg)`, or `SeatVar(reg)` evaluated per acting seat).
@@ -749,6 +849,10 @@ pub enum KeeperMicroOp {
         from_box: BoxAddr,
         to_box: BoxAddr,
         #[serde(default)]
+        from_site: SiteSel,
+        #[serde(default)]
+        to_site: SiteSel,
+        #[serde(default)]
         ring_offset: Option<i8>,
         #[serde(default)]
         max_items: Option<CountSource>,
@@ -758,6 +862,103 @@ pub enum KeeperMicroOp {
         set_group_reg_from_last: Option<u8>,
         #[serde(default)]
         set_pivot_to: Option<SeatRef>,
+    },
+    AluCompute {
+        dst: VarDest,
+        op: AluBinOp,
+        lhs: VarOperand,
+        rhs: VarOperand,
+        #[serde(default)]
+        vis: BoxVisSpec,
+    },
+    ReduceSeats {
+        dst: VarDest,
+        reg: u8,
+        mode: ReduceMode,
+        #[serde(default)]
+        filter_nonzero_reg: Option<u8>,
+    },
+    TransferMoneyVar {
+        #[serde(default)]
+        from_seat: Option<SeatRef>,
+        #[serde(default)]
+        to_seat: Option<SeatRef>,
+        amount: VarOperand,
+    },
+    QueryBestPattern {
+        box_a: BoxAddr,
+        #[serde(default)]
+        box_b: Option<BoxAddr>,
+        out_score_var: VarDest,
+    },
+    QuerySitePiece {
+        box_addr: BoxAddr,
+        site: VarOperand,
+        #[serde(default)]
+        out_type_var: Option<VarDest>,
+        #[serde(default)]
+        out_rank_var: Option<VarDest>,
+    },
+    SetCurrentSeat {
+        seat: SeatRef,
+        #[serde(default)]
+        step_offset: i8,
+    },
+    SetTerminal {
+        #[serde(default)]
+        winning_group_var: Option<VarOperand>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum YieldSchedule {
+    Single(SeatRef),
+    SimultaneousAll,
+    PriorityInterrupt {
+        origin_seat: SeatRef,
+        on_all_pass_block: String,
+        #[serde(default)]
+        push_return_block: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SiteFilter {
+    EmptyOnly,
+    OccupiedOnly,
+    AdjacentAlongEdges {
+        box_decl_slot: u8,
+        #[serde(default)]
+        per_seat: bool,
+        from_site_var: VarOperand,
+        #[serde(default)]
+        allow_occupied: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum YieldDomain {
+    IntRange {
+        min_val: VarOperand,
+        max_val: VarOperand,
+        #[serde(default = "default_i32_one")]
+        step_unit: i32,
+        #[serde(default)]
+        allow_pass: bool,
+        out_var: VarDest,
+    },
+    BoardSite {
+        target_box: BoxAddr,
+        site_filter: SiteFilter,
+        #[serde(default)]
+        move_from_box: Option<BoxAddr>,
+        #[serde(default)]
+        move_from_site: SiteSel,
+        #[serde(default)]
+        allow_pass: bool,
+        out_site_var: VarDest,
+        #[serde(default)]
+        vis: BoxVisSpec,
     },
 }
 
@@ -856,6 +1057,18 @@ pub enum IrOp {
     },
     PlayerSelectStep {
         mode: String,
+        next_pc: u8,
+    },
+    CallSubStep {
+        target_pc: u8,
+        return_pc: u8,
+    },
+    RetSubStep {
+        fallback_pc: u8,
+    },
+    PlayerYieldStep {
+        schedule: String,
+        domain: String,
         next_pc: u8,
     },
 }

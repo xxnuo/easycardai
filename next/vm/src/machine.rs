@@ -110,6 +110,7 @@ fn deal_and_reset_zones(rule: &CompiledRule, st: &mut VmState, rng: &mut FastRng
                 back_group: c.back_group,
                 order_idx: (idx & 0xFF) as u8,
                 known_mask: 0,
+                site_id: idx as u16,
                 public_feasible: feas,
             };
             idx += 1;
@@ -125,6 +126,7 @@ fn deal_and_reset_zones(rule: &CompiledRule, st: &mut VmState, rng: &mut FastRng
 
     for (pos, inst) in st.instances[..idx].iter_mut().enumerate() {
         inst.order_idx = (pos & 0xFF) as u8;
+        inst.site_id = pos as u16;
     }
     for pos in 0..idx {
         let tid = st.instances[pos].type_id;
@@ -424,13 +426,22 @@ fn eval_guard_cond(rule: &CompiledRule, st: &VmState, cond: GuardCond) -> bool {
             let s = resolve_seat_ref(rule, st, seat) as usize;
             (reg as usize) < MAX_SEAT_REGS && st.seat_regs[s][reg as usize] >= min_val
         }
+        GuardCond::CmpVars { op, lhs, rhs } => {
+            let a = crate::machine_isa::eval_var_operand(rule, st, lhs, None);
+            let b = crate::machine_isa::eval_var_operand(rule, st, rhs, None);
+            crate::machine_isa::eval_cmp_op(op, a, b)
+        }
+        GuardCond::BoxSiteOccupied { box_addr, site } => {
+            let sv = crate::machine_isa::eval_var_operand(rule, st, site, None);
+            crate::machine_isa::is_box_site_occupied(rule, st, box_addr, sv)
+        }
     }
 }
 
 fn enter_block(rule: &CompiledRule, st: &mut VmState, mut target_pc: u8) {
     let mut hops = 0usize;
     loop {
-        if target_pc == BLOCK_HALT || (target_pc as usize) >= rule.spec.blocks.len() || hops > 32 {
+        if target_pc == BLOCK_HALT || (target_pc as usize) >= rule.spec.blocks.len() || hops > 512 {
             st.pending_mode = PendingMode::Terminal;
             return;
         }
@@ -572,6 +583,18 @@ fn enter_block(rule: &CompiledRule, st: &mut VmState, mut target_pc: u8) {
                 crate::machine_automaton::enter_player_select(rule, st, *mode);
                 return;
             }
+            BlockKind::CallSub { restore_actor, .. } => {
+                target_pc = crate::machine_isa::exec_call_sub(st, e_then, e_else, *restore_actor);
+                hops += 1;
+            }
+            BlockKind::RetSub { .. } => {
+                target_pc = crate::machine_isa::exec_ret_sub(st, e_then);
+                hops += 1;
+            }
+            BlockKind::PlayerYield { schedule, .. } => {
+                crate::machine_isa::enter_player_yield(rule, st, schedule);
+                return;
+            }
         }
     }
 }
@@ -592,6 +615,10 @@ pub fn keeper_complete(rule: &CompiledRule, st: &mut VmState) {
         match &rule.spec.blocks[pc].kind {
             BlockKind::PlayerSelect {
                 mode: PlayerScheduleMode::SimultaneousAll,
+                ..
+            }
+            | BlockKind::PlayerYield {
+                schedule: YieldSchedule::SimultaneousAll,
                 ..
             } => {
                 if st.barrier_pending_mask == 0 {
@@ -939,7 +966,10 @@ pub fn legal_actions(rule: &CompiledRule, st: &VmState, out: &mut Vec<VmAction>)
         BlockKind::TargetedRuleLoop { .. } => {
             crate::machine_targeted::legal_actions_targeted_loop(rule, st, out);
         }
-        BlockKind::KeeperOp { .. } | BlockKind::RandomOp { .. } => {}
+        BlockKind::KeeperOp { .. }
+        | BlockKind::RandomOp { .. }
+        | BlockKind::CallSub { .. }
+        | BlockKind::RetSub { .. } => {}
         BlockKind::PlayerSelect {
             mode,
             from_box,
@@ -949,6 +979,11 @@ pub fn legal_actions(rule: &CompiledRule, st: &VmState, out: &mut Vec<VmAction>)
             crate::machine_automaton::legal_actions_player_select(
                 rule, st, *mode, *from_box, selector, out,
             );
+        }
+        BlockKind::PlayerYield {
+            schedule, domain, ..
+        } => {
+            crate::machine_isa::legal_actions_player_yield(rule, st, schedule, domain, out);
         }
     }
 }
@@ -1401,7 +1436,10 @@ pub fn step(rule: &CompiledRule, st: &mut VmState, action: VmAction) -> Option<F
                 *bounty_draw_on_group1_elim, *wipe_pivot_on_group0_elim, *unit_stake, &mut ev_cards,
             );
         }
-        BlockKind::KeeperOp { .. } | BlockKind::RandomOp { .. } => {}
+        BlockKind::KeeperOp { .. }
+        | BlockKind::RandomOp { .. }
+        | BlockKind::CallSub { .. }
+        | BlockKind::RetSub { .. } => {}
         BlockKind::PlayerSelect {
             mode,
             from_box,
@@ -1424,6 +1462,21 @@ pub fn step(rule: &CompiledRule, st: &mut VmState, action: VmAction) -> Option<F
                 *set_pivot_to,
                 *record_to_seat_mask_var,
                 next_pc,
+                &mut ev_cards,
+            );
+        }
+        BlockKind::PlayerYield {
+            schedule, domain, ..
+        } => {
+            let alt_pc = rule.block_edges[pc].1;
+            ev_summary = crate::machine_isa::step_player_yield(
+                rule,
+                st,
+                action,
+                schedule,
+                domain,
+                next_pc,
+                alt_pc,
                 &mut ev_cards,
             );
         }

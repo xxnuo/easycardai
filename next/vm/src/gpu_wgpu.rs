@@ -630,6 +630,9 @@ fn encode_gpu_cfg_ops(rule: &CompiledRule) -> [[i32; 4]; 32] {
                     | GuardCond::SeatCardCountAtLeast { seat, card_id, min_count } => {
                         ([1, 4, e0, e1], [enc_sr_gpu(rule, seat), card_id as i32, min_count as i32, piv])
                     }
+                    GuardCond::CmpVars { .. } | GuardCond::BoxSiteOccupied { .. } => {
+                        ([1, 0, e0, e1], [0, 0, 0, piv])
+                    }
                 }
             }
             BlockKind::SequentialAuction { max_level, redeal_on_all_pass_max, .. } => {
@@ -652,6 +655,7 @@ fn encode_gpu_cfg_ops(rule: &CompiledRule) -> [[i32; 4]; 32] {
                     let piv = set_pivot_to.map_or(-1, |s| enc_sr_gpu(rule, s));
                     ([6, fs, ts, e0], [ring_offset.unwrap_or(0) as i32, i32::from(ring_offset.is_some()), piv, 0])
                 }
+                _ => ([5, 4, 0, e0], [0, 0, 0, 0]),
             },
             BlockKind::RandomOp { op, .. } => match *op {
                 RandomMicroOp::ShuffleBox { .. } => ([7, 0, 0, e0], [0, 0, 0, 0]),

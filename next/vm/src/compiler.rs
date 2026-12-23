@@ -103,7 +103,25 @@ impl CompiledRule {
                 }
                 BlockKind::TrickFollowLoop { .. }
                 | BlockKind::SecretPartitionAssign { .. }
-                | BlockKind::Aux0Exchange { .. } => {
+                | BlockKind::Aux0Exchange { .. }
+                | BlockKind::CallSub { .. }
+                | BlockKind::RetSub { .. }
+                | BlockKind::PlayerYield { .. } => {
+                    has_cpu_only_block = true;
+                }
+                BlockKind::KeeperOp { op, .. }
+                    if !matches!(
+                        op,
+                        KeeperMicroOp::SetGlobalVar { .. }
+                            | KeeperMicroOp::SetSeatVar { .. }
+                            | KeeperMicroOp::SetVisVar { .. }
+                            | KeeperMicroOp::MoveBox {
+                                from_site: SiteSel::Any,
+                                to_site: SiteSel::Any,
+                                ..
+                            }
+                    ) =>
+                {
                     has_cpu_only_block = true;
                 }
                 BlockKind::SubsetCompareLoop {
@@ -362,7 +380,9 @@ impl CompiledRule {
                                 ));
                             }
                         }
-                        GuardCond::PriorOrderMinLen(_) => {}
+                        GuardCond::PriorOrderMinLen(_)
+                        | GuardCond::CmpVars { .. }
+                        | GuardCond::BoxSiteOccupied { .. } => {}
                     }
                     (
                         resolve_target(then_block, &blk.id)?,
@@ -503,34 +523,73 @@ impl CompiledRule {
                 | BlockKind::PlayerSelect { next_block, .. } => {
                     (resolve_target(next_block, &blk.id)?, BLOCK_HALT)
                 }
+                BlockKind::CallSub {
+                    target_block,
+                    return_block,
+                    ..
+                } => (
+                    resolve_target(target_block, &blk.id)?,
+                    resolve_target(return_block, &blk.id)?,
+                ),
+                BlockKind::RetSub { fallback_block } => {
+                    let fb = if fallback_block.is_empty() {
+                        BLOCK_HALT
+                    } else {
+                        resolve_target(fallback_block, &blk.id)?
+                    };
+                    (fb, BLOCK_HALT)
+                }
+                BlockKind::PlayerYield {
+                    schedule,
+                    next_block,
+                    ..
+                } => {
+                    let e0 = resolve_target(next_block, &blk.id)?;
+                    let e1 = match schedule {
+                        YieldSchedule::Single(sr) => {
+                            check_seat_ref(*sr, &blk.id)?;
+                            BLOCK_HALT
+                        }
+                        YieldSchedule::SimultaneousAll => BLOCK_HALT,
+                        YieldSchedule::PriorityInterrupt {
+                            origin_seat,
+                            on_all_pass_block,
+                            push_return_block,
+                        } => {
+                            check_seat_ref(*origin_seat, &blk.id)?;
+                            if let Some(ret_b) = push_return_block {
+                                let _ = resolve_target(ret_b, &blk.id)?;
+                            }
+                            resolve_target(on_all_pass_block, &blk.id)?
+                        }
+                    };
+                    (e0, e1)
+                }
             };
             edges.push(edge);
         }
 
-        let is_zero_step = |k: &BlockKind| {
+        let is_readonly_zero_step = |k: &BlockKind| {
             matches!(
                 k,
-                BlockKind::GuardJump { .. }
-                    | BlockKind::SecretPartitionAssign { .. }
-                    | BlockKind::KeeperOp { .. }
-                    | BlockKind::RandomOp { .. }
+                BlockKind::GuardJump { .. } | BlockKind::SecretPartitionAssign { .. }
             )
         };
         for start_pc in 0..spec.blocks.len() {
-            if is_zero_step(&spec.blocks[start_pc].kind) {
-                let mut stack = vec![(start_pc as u8, 0u64)];
+            if is_readonly_zero_step(&spec.blocks[start_pc].kind) {
+                let mut stack = vec![(start_pc as u8, 0u128)];
                 while let Some((cur, visited_mask)) = stack.pop() {
                     if cur == BLOCK_HALT {
                         continue;
                     }
-                    let bit = 1u64 << (cur as usize);
+                    let bit = 1u128 << (cur as usize);
                     if (visited_mask & bit) != 0 {
                         return Err(format!(
                             "Pass1 Error: cycle detected in zero-step blocks involving '{}'",
                             spec.blocks[cur as usize].id
                         ));
                     }
-                    if is_zero_step(&spec.blocks[cur as usize].kind) {
+                    if is_readonly_zero_step(&spec.blocks[cur as usize].kind) {
                         let (t_pc, e_pc) = edges[cur as usize];
                         let next_mask = visited_mask | bit;
                         stack.push((t_pc, next_mask));
@@ -785,6 +844,18 @@ impl CompiledRule {
                     mode: format!("{:?}", mode),
                     next_pc: e0,
                 }),
+                BlockKind::CallSub { .. } => ops.push(IrOp::CallSubStep {
+                    target_pc: e0,
+                    return_pc: e1,
+                }),
+                BlockKind::RetSub { .. } => ops.push(IrOp::RetSubStep { fallback_pc: e0 }),
+                BlockKind::PlayerYield {
+                    schedule, domain, ..
+                } => ops.push(IrOp::PlayerYieldStep {
+                    schedule: format!("{:?}", schedule),
+                    domain: format!("{:?}", domain),
+                    next_pc: e0,
+                }),
             }
         }
         ops
@@ -856,6 +927,18 @@ impl CompiledRule {
                 IrOp::PlayerSelectStep { mode, next_pc } => {
                     format!("  player.select {} ->@{}", mode, next_pc)
                 }
+                IrOp::CallSubStep {
+                    target_pc,
+                    return_pc,
+                } => format!("  frame.call ->@{} (ret ->@{})", target_pc, return_pc),
+                IrOp::RetSubStep { fallback_pc } => {
+                    format!("  frame.ret (fallback ->@{})", fallback_pc)
+                }
+                IrOp::PlayerYieldStep {
+                    schedule,
+                    domain,
+                    next_pc,
+                } => format!("  player.yield [{} | {}] ->@{}", schedule, domain, next_pc),
             })
             .collect();
 

@@ -18,7 +18,8 @@ use crate::ir::{
     GuardCond, InitialActorPolicy, ItemSelector, KeeperMicroOp, LoopTerminationSpec,
     LoopTransferSpec, MarkerWildSpec, PartitionMode, PartitionPatternSpec, PlayerScheduleMode,
     RandomMicroOp, RankRemap, SeatRef, SeatTarget, SecretAssignMode, SelectorExtremum,
-    SubsetPatternKind, VisibilityMode, WildSelector, MAX_REGS, MAX_TYPES,
+    SubsetPatternKind, VarOperand, VisibilityMode, WildSelector, YieldDomain, YieldSchedule,
+    MAX_REGS, MAX_TYPES,
 };
 use crate::machine::resolve_seat_ref_public;
 use crate::machine_automaton::{resolve_box_addr, resolve_vis_mask};
@@ -192,6 +193,12 @@ pub const TOK_BLK_RANDOM_OP: u16 = 808;
 pub const TOK_BLK_PLAYER_SELECT: u16 = 809;
 pub const TOK_SEAT_BOX2_CARDS: u16 = 810;
 pub const TOK_CARRY_VARS: u16 = 811;
+pub const TOK_BLK_CALL_SUB: u16 = 812;
+pub const TOK_BLK_RET_SUB: u16 = 813;
+pub const TOK_BLK_PLAYER_YIELD: u16 = 814;
+pub const TOK_GUARD_CMP_VARS: u16 = 815;
+pub const TOK_GUARD_SITE_OCC: u16 = 816;
+pub const TOK_FRAME_DEPTH_TAG: u16 = 817;
 
 /// `832 ..= 1023` (192 slots): Reserved future vocabulary expansion.
 pub const TOK_RESERVED_BASE: u16 = 832;
@@ -460,6 +467,22 @@ impl TokenHistoryStep {
                         resolve_box_addr(rule, st_before, *to_box, Some(action.actor));
                     cards_known_mask = resolve_vis_mask(st_before, *vis, src_owner, dst_owner)
                         | (1u16 << action.actor);
+                }
+                BlockKind::PlayerYield { schedule, domain, .. } => {
+                    if matches!(schedule, YieldSchedule::SimultaneousAll) {
+                        let rem_after = st_before.barrier_pending_mask & !(1u16 << action.actor);
+                        if rem_after != 0 {
+                            option_known_mask = 1u16 << action.actor;
+                        }
+                    }
+                    if let YieldDomain::BoardSite { target_box, vis, .. } = domain {
+                        let (_, dst_o) =
+                            resolve_box_addr(rule, st_before, *target_box, Some(action.actor));
+                        let m = resolve_vis_mask(st_before, *vis, Some(action.actor), dst_o)
+                            | (1u16 << action.actor);
+                        cards_known_mask = m;
+                        option_known_mask &= m;
+                    }
                 }
                 _ => {}
             }
@@ -997,6 +1020,46 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
                 encode_box_vis(*vis, &mut out);
                 push_edge(&mut out, e0);
             }
+            BlockKind::CallSub { restore_actor, .. } => {
+                out.push(TOK_BLK_CALL_SUB);
+                out.push(encode_bool(*restore_actor));
+                push_edge(&mut out, e0);
+                push_edge(&mut out, e1);
+            }
+            BlockKind::RetSub { .. } => {
+                out.push(TOK_BLK_RET_SUB);
+                push_edge(&mut out, e0);
+            }
+            BlockKind::PlayerYield { schedule, domain, .. } => {
+                out.push(TOK_BLK_PLAYER_YIELD);
+                match schedule {
+                    YieldSchedule::Single(sr) => {
+                        out.push(encode_nonneg_int(0));
+                        encode_seat_ref(*sr, &mut out);
+                    }
+                    YieldSchedule::SimultaneousAll => out.push(encode_nonneg_int(1)),
+                    YieldSchedule::PriorityInterrupt { origin_seat, push_return_block, .. } => {
+                        out.push(encode_nonneg_int(2));
+                        encode_seat_ref(*origin_seat, &mut out);
+                        out.push(encode_bool(push_return_block.is_some()));
+                        push_edge(&mut out, e1);
+                    }
+                }
+                match *domain {
+                    YieldDomain::IntRange { step_unit, allow_pass, .. } => {
+                        out.push(encode_nonneg_int(0));
+                        out.push(encode_signed_int(step_unit));
+                        out.push(encode_bool(allow_pass));
+                    }
+                    YieldDomain::BoardSite { target_box, allow_pass, vis, .. } => {
+                        out.push(encode_nonneg_int(1));
+                        encode_box_addr(target_box, &mut out);
+                        out.push(encode_bool(allow_pass));
+                        encode_box_vis(vis, &mut out);
+                    }
+                }
+                push_edge(&mut out, e0);
+            }
         }
     }
 
@@ -1061,6 +1124,31 @@ fn encode_guard_cond(cond: GuardCond, perm: &SymmetryPermuter, out: &mut Vec<u16
             out.push(encode_nonneg_int(reg as u16));
             out.push(encode_signed_int(min_val));
         }
+        GuardCond::CmpVars { op, lhs, rhs } => {
+            out.push(TOK_GUARD_CMP_VARS);
+            out.push(encode_nonneg_int(op as u16));
+            encode_var_operand(lhs, out);
+            encode_var_operand(rhs, out);
+        }
+        GuardCond::BoxSiteOccupied { box_addr, site } => {
+            out.push(TOK_GUARD_SITE_OCC);
+            encode_box_addr(box_addr, out);
+            encode_var_operand(site, out);
+        }
+    }
+}
+
+fn encode_var_operand(op: VarOperand, out: &mut Vec<u16>) {
+    match op {
+        VarOperand::Const(v) => { out.push(encode_nonneg_int(0)); out.push(encode_signed_int(v)); }
+        VarOperand::GlobalVar(r) => { out.push(encode_nonneg_int(1)); out.push(encode_nonneg_int(r as u16)); }
+        VarOperand::SeatVar { seat, reg } => { out.push(encode_nonneg_int(2)); encode_seat_ref(seat, out); out.push(encode_nonneg_int(reg as u16)); }
+        VarOperand::MoneyBalance(sr) => { out.push(encode_nonneg_int(3)); encode_seat_ref(sr, out); }
+        VarOperand::MoneyPot => out.push(encode_nonneg_int(4)),
+        VarOperand::BoxCount(b) => { out.push(encode_nonneg_int(5)); encode_box_addr(b, out); }
+        VarOperand::NumSeats => out.push(encode_nonneg_int(6)),
+        VarOperand::SeatIndex(sr) => { out.push(encode_nonneg_int(7)); encode_seat_ref(sr, out); }
+        VarOperand::FrameDepth => out.push(encode_nonneg_int(8)),
     }
 }
 
@@ -1164,6 +1252,35 @@ fn encode_keeper_op(op: KeeperMicroOp, out: &mut Vec<u16>) {
             out.push(ring_offset.map_or(TOK_NONE_SENTINEL, |o| encode_signed_int(o as i32)));
             encode_box_vis(vis, out);
         }
+        KeeperMicroOp::AluCompute { op: bin, lhs, rhs, .. } => {
+            out.push(encode_nonneg_int(4));
+            out.push(encode_nonneg_int(bin as u16));
+            encode_var_operand(lhs, out);
+            encode_var_operand(rhs, out);
+        }
+        KeeperMicroOp::ReduceSeats { reg, mode, .. } => {
+            out.push(encode_nonneg_int(5));
+            out.push(encode_nonneg_int(reg as u16));
+            out.push(encode_nonneg_int(mode as u16));
+        }
+        KeeperMicroOp::TransferMoneyVar { amount, .. } => {
+            out.push(encode_nonneg_int(6));
+            encode_var_operand(amount, out);
+        }
+        KeeperMicroOp::QueryBestPattern { box_a, .. } => {
+            out.push(encode_nonneg_int(7));
+            encode_box_addr(box_a, out);
+        }
+        KeeperMicroOp::QuerySitePiece { box_addr, site, .. } => {
+            out.push(encode_nonneg_int(8));
+            encode_box_addr(box_addr, out);
+            encode_var_operand(site, out);
+        }
+        KeeperMicroOp::SetCurrentSeat { step_offset, .. } => {
+            out.push(encode_nonneg_int(9));
+            out.push(encode_signed_int(step_offset as i32));
+        }
+        KeeperMicroOp::SetTerminal { .. } => out.push(encode_nonneg_int(10)),
     }
 }
 
@@ -1387,6 +1504,13 @@ pub fn encode_decision_frame(
     if st.last_flip_card >= 0 && (st.last_flip_card as usize) < rule.num_types {
         out.push(TOK_FLIP_CHECK_TAG);
         out.push(perm.card_tok(st.last_flip_card as u8));
+    }
+    if st.frame_depth > 0 {
+        out.push(TOK_FRAME_DEPTH_TAG);
+        out.push(encode_nonneg_int(st.frame_depth as u16));
+        let top_f = &st.frame_stack[(st.frame_depth - 1) as usize];
+        out.push(encode_nonneg_int(top_f.return_pc as u16));
+        out.push(encode_rel_seat(top_f.saved_actor, observer_seat, n_seats));
     }
 
     // Pattern Memory Slots (`MEM_ACTIVE_SUBSET` & `MEM_LAST_SINGLE`)
@@ -1887,6 +2011,12 @@ pub fn disassemble_token(tok: u16) -> String {
         TOK_BLK_PLAYER_SELECT => "OP_PLY_SEL".into(),
         TOK_SEAT_BOX2_CARDS => "SEAT_BOX2".into(),
         TOK_CARRY_VARS => "CARRY_VARS".into(),
+        TOK_BLK_CALL_SUB => "OP_CALL".into(),
+        TOK_BLK_RET_SUB => "OP_RET".into(),
+        TOK_BLK_PLAYER_YIELD => "OP_PLY_YIELD".into(),
+        TOK_GUARD_CMP_VARS => "GUARD_CMP".into(),
+        TOK_GUARD_SITE_OCC => "GUARD_SITE_OCC".into(),
+        TOK_FRAME_DEPTH_TAG => "FRAME_STACK".into(),
         _ => format!("RSV#{}", tok),
     }
 }

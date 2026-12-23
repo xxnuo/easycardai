@@ -118,7 +118,7 @@ fn main() {
         }
 
         _ => {
-            println!("UniGame-VM v0.7: Universal Permissioned-Box & Automaton Game VM + |V|=1024 Pure-Integer Tokenizer");
+            println!("UniGame-VM v0.8: Universal Permissioned-Box, FrameStack & Automaton Game VM + |V|=1024 Pure-Integer Tokenizer");
             println!("Usage:");
             println!("  unigame-vm check-ts [games_dir|file.ts]    Compile & verify external TypeScript programs");
             println!("  unigame-vm bench [--rule all|key|file.ts] [--episodes 16384]");

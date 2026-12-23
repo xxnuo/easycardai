@@ -468,16 +468,18 @@ pub fn generate_subset_actions(
                         if num_powers == 0 {
                             continue;
                         }
+                        let step = (*step_delta as i16).max(1);
                         let min_ep = rule.distinct_ranks[0];
                         let max_ep =
                             (*max_rank).min(*rule.distinct_ranks.last().unwrap_or(&0));
-                        let max_start = max_ep - (len as i16 - 1);
+                        let span = (len as i16 - 1).saturating_mul(step);
+                        let max_start = max_ep - span;
                         if max_start < min_ep {
                             continue;
                         }
 
                         for start_ep in min_ep..=max_start {
-                            let end_ep = start_ep + (len as i16 - 1);
+                            let end_ep = start_ep + span;
                             if let Some(t) = active_target {
                                 if meld.tier == t.tier && end_ep <= t.primary_key {
                                     continue;
@@ -493,7 +495,8 @@ pub fn generate_subset_actions(
                             base_act.declared_key = end_ep;
                             base_act.declared_shape = shape_sig;
 
-                            for ep in start_ep..=end_ep {
+                            for step_idx in 0..(len as i16) {
+                                let ep = start_ep + step_idx * step;
                                 let mut need = *tuple_size;
                                 if let Ok(p_idx) = power_levels[..num_powers].binary_search(&ep) {
                                     for k in 0..(p_types_nonwild_len[p_idx] as usize) {

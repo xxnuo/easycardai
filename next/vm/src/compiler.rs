@@ -103,10 +103,7 @@ impl CompiledRule {
                 }
                 BlockKind::TrickFollowLoop { .. }
                 | BlockKind::SecretPartitionAssign { .. }
-                | BlockKind::Aux0Exchange { .. }
-                | BlockKind::KeeperOp { .. }
-                | BlockKind::RandomOp { .. }
-                | BlockKind::PlayerSelect { .. } => {
+                | BlockKind::Aux0Exchange { .. } => {
                     has_cpu_only_block = true;
                 }
                 BlockKind::SubsetCompareLoop {
@@ -123,7 +120,8 @@ impl CompiledRule {
                 _ => {}
             }
         }
-        let gpu_compatible = spec.num_seats <= 4 && !has_cpu_only_block;
+        let gpu_compatible =
+            spec.num_seats <= 4 && spec.blocks.len() <= 16 && !has_cpu_only_block;
 
         let rule_probe = Self::pass2_compute_probe(&spec, total_cards);
         let lowered_ir = Self::pass3_lower_ir_ops(&spec, &block_edges);

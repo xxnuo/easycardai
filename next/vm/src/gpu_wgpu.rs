@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::compiler::CompiledRule;
 use crate::ir::{
-    BlockKind, LoopTerminationSpec, LoopTransferSpec, PartitionMode, ScaleTriggerSpec,
-    SubsetPatternKind, MAX_CARDS, MAX_TYPES,
+    BlockKind, BoxAddr, CardSelectFilter, CountSource, GuardCond, KeeperMicroOp,
+    LoopTerminationSpec, LoopTransferSpec, PartitionMode, PlayerScheduleMode, RandomMicroOp,
+    ScaleTriggerSpec, SeatRef, SeatTarget, SubsetPatternKind, MAX_CARDS, MAX_TYPES,
 };
 
 #[repr(C)]
@@ -49,6 +50,13 @@ pub struct GpuRuleHeader {
     pub batch_episodes: u32,
     pub base_seed_lo: u32,
     pub base_seed_hi: u32,
+
+    pub num_cfg_blocks: u32,
+    pub prior_order_len: u32,
+    pub pad_cfg0: u32,
+    pub pad_cfg1: u32,
+
+    pub cfg_ops: [[i32; 4]; 32],
 }
 
 #[repr(C)]
@@ -557,7 +565,117 @@ fn build_gpu_rule_buffers(
         batch_episodes,
         base_seed_lo: (base_seed & 0xFFFF_FFFF) as u32,
         base_seed_hi: (base_seed >> 32) as u32,
+        num_cfg_blocks: rule.spec.blocks.len().min(16) as u32,
+        prior_order_len: rule.spec.setup.prior_order.len() as u32,
+        pad_cfg0: 0,
+        pad_cfg1: 0,
+        cfg_ops: encode_gpu_cfg_ops(rule),
     };
 
     (header, meta_arr, deck_arr)
+}
+
+fn enc_sr_gpu(rule: &CompiledRule, sr: SeatRef) -> i32 {
+    let n = (rule.spec.num_seats as i32).max(1);
+    match sr {
+        SeatRef::Fixed(s) => (s as i32).clamp(0, n - 1),
+        SeatRef::CurrentActor => 10,
+        SeatRef::PivotSeat => 11,
+        SeatRef::PriorOrderIndex(rel) => {
+            let po = &rule.spec.setup.prior_order;
+            if po.is_empty() {
+                0
+            } else {
+                let idx = if rel >= 0 {
+                    (rel as usize).min(po.len() - 1)
+                } else {
+                    po.len().saturating_sub(rel.unsigned_abs() as usize)
+                };
+                (po[idx] as i32).clamp(0, n - 1)
+            }
+        }
+    }
+}
+
+fn enc_tgt_gpu(rule: &CompiledRule, t: SeatTarget) -> i32 {
+    match t {
+        SeatTarget::AllSeats => 0,
+        SeatTarget::OneSeat(sr) => 100 + enc_sr_gpu(rule, sr),
+        SeatTarget::OtherThan(sr) => 200 + enc_sr_gpu(rule, sr),
+    }
+}
+
+fn enc_cs_gpu(cs: CountSource) -> i32 {
+    match cs {
+        CountSource::Fixed(k) => (k as i32).clamp(0, 64),
+        CountSource::GlobalVar(r) => 100 + (r.min(15) as i32),
+        CountSource::SeatVar(r) => 200 + (r.min(7) as i32),
+    }
+}
+
+fn encode_gpu_cfg_ops(rule: &CompiledRule) -> [[i32; 4]; 32] {
+    let mut ops = [[0i32; 4]; 32];
+    let n_blks = rule.spec.blocks.len().min(16);
+    for pc in 0..n_blks {
+        let (e0, e1) = (rule.block_edges[pc].0 as i32, rule.block_edges[pc].1 as i32);
+        let (w0, w1) = match &rule.spec.blocks[pc].kind {
+            BlockKind::GuardJump { cond, set_pivot_on_true, .. } => {
+                let piv = set_pivot_on_true.map_or(-1, |s| enc_sr_gpu(rule, s));
+                match *cond {
+                    GuardCond::PriorOrderMinLen(n) => ([1, 0, e0, e1], [n as i32, 0, 0, piv]),
+                    GuardCond::RegAtLeast { reg, min_val } => ([1, 1, e0, e1], [reg as i32, min_val, 0, piv]),
+                    GuardCond::SeatVarAtLeast { seat, reg, min_val } => ([1, 2, e0, e1], [enc_sr_gpu(rule, seat), reg as i32, min_val, piv]),
+                    GuardCond::SamePartitionGroup { a, b } => ([1, 3, e0, e1], [enc_sr_gpu(rule, a), enc_sr_gpu(rule, b), 0, piv]),
+                    GuardCond::PartitionCardCountAtLeast { seat, card_id, min_count }
+                    | GuardCond::SeatCardCountAtLeast { seat, card_id, min_count } => {
+                        ([1, 4, e0, e1], [enc_sr_gpu(rule, seat), card_id as i32, min_count as i32, piv])
+                    }
+                }
+            }
+            BlockKind::SequentialAuction { max_level, redeal_on_all_pass_max, .. } => {
+                ([2, *max_level as i32, *redeal_on_all_pass_max as i32, e0], [0, 0, 0, 0])
+            }
+            BlockKind::SimultaneousOptions { options, .. } => {
+                let min_m = options.iter().find(|o| o.scale_factor >= 4).map_or(0, |o| o.min_money.clamp(0, i32::MAX as i64) as i32);
+                ([3, min_m, e0, 0], [0, 0, 0, 0])
+            }
+            BlockKind::SimultaneousRotateCards { count, offset, .. } => {
+                ([4, *count as i32, *offset as i32, e0], [0, 0, 0, 0])
+            }
+            BlockKind::KeeperOp { op, .. } => match *op {
+                KeeperMicroOp::SetGlobalVar { reg, val, add, .. } => ([5, i32::from(add), reg as i32, e0], [0, val, 0, 0]),
+                KeeperMicroOp::SetSeatVar { target, reg, val, add, .. } => ([5, 2 + i32::from(add), reg as i32, e0], [enc_tgt_gpu(rule, target), val, 0, 0]),
+                KeeperMicroOp::SetVisVar { .. } => ([5, 4, 0, e0], [0, 0, 0, 0]),
+                KeeperMicroOp::MoveBox { from_box, to_box, ring_offset, set_pivot_to, .. } => {
+                    let fs = match from_box { BoxAddr::SeatSlot { slot, .. } => slot as i32, BoxAddr::Global(_) => 0 };
+                    let ts = match to_box { BoxAddr::SeatSlot { slot, .. } => slot as i32, BoxAddr::Global(_) => 0 };
+                    let piv = set_pivot_to.map_or(-1, |s| enc_sr_gpu(rule, s));
+                    ([6, fs, ts, e0], [ring_offset.unwrap_or(0) as i32, i32::from(ring_offset.is_some()), piv, 0])
+                }
+            },
+            BlockKind::RandomOp { op, .. } => match *op {
+                RandomMicroOp::ShuffleBox { .. } => ([7, 0, 0, e0], [0, 0, 0, 0]),
+                RandomMicroOp::RollVar { seat, reg, min_val, max_val, .. } => {
+                    let (sk, s_enc) = match seat { Some(sr) => (2, enc_sr_gpu(rule, sr)), None => (1, 0) };
+                    ([7, sk, reg as i32, e0], [s_enc, min_val, max_val, 0])
+                }
+            },
+            BlockKind::PlayerSelect { mode, from_box, to_box, selector, set_pivot_to, .. } => {
+                let is_sim = i32::from(matches!(mode, PlayerScheduleMode::SimultaneousAll));
+                let from_sr = match *from_box { BoxAddr::SeatSlot { seat, .. } => enc_sr_gpu(rule, seat), BoxAddr::Global(_) => 10 };
+                let to_sr = match *to_box { BoxAddr::SeatSlot { seat, .. } => enc_sr_gpu(rule, seat), BoxAddr::Global(_) => 10 };
+                let piv = set_pivot_to.map_or(-1, |s| enc_sr_gpu(rule, s));
+                ([8, is_sim, enc_cs_gpu(selector.min_count), e0], [enc_cs_gpu(selector.max_count), from_sr, to_sr, piv])
+            }
+            BlockKind::SequentialTransferCard { from_seat, to_seat, filter, set_pivot_to, .. } => {
+                let cnt = match *filter { CardSelectFilter::AnyCount { count, .. } => count, _ => 1 };
+                let piv = set_pivot_to.map_or(-1, |s| enc_sr_gpu(rule, s));
+                ([8, 0, cnt as i32, e0], [cnt as i32, enc_sr_gpu(rule, *from_seat), enc_sr_gpu(rule, *to_seat), piv])
+            }
+            _ => ([0, 0, 255, 255], [0, 0, 0, 0]),
+        };
+        ops[pc * 2] = w0;
+        ops[pc * 2 + 1] = w1;
+    }
+    ops
 }

@@ -554,7 +554,7 @@ export const Pattern = {
     assertInt("Pattern.adjacencyChain", "lenMin", opts.lenMin, 1, 24);
     assertInt("Pattern.adjacencyChain", "lenMax", opts.lenMax, opts.lenMin, 24);
     assertInt("Pattern.adjacencyChain", "tupleSize", opts.tupleSize, 1, 24);
-    assertInt("Pattern.adjacencyChain", "stepDelta", opts.stepDelta, 0, 4);
+    assertInt("Pattern.adjacencyChain", "stepDelta", opts.stepDelta, 0, 64);
     return {
       id: 0,
       name: opts.name,

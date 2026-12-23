@@ -1002,5 +1002,126 @@ mod tests {
         let st2 = new_episode_with_carry(&rule, 2027002, &carry1);
         assert_eq!(st2.regs[5], 2);
         assert_eq!(st2.seat_regs[pivot as usize][4], 1);
+        assert!(rule.gpu_compatible);
+    }
+
+    #[test]
+    fn test_v07_cross_genre_dice_cup_spatial_board_lines_and_gpu_automaton() {
+        use crate::tokenizer::{encode_episode_observation, SymmetryPermuter, VOCAB_SIZE};
+
+        let gd_rule = CompiledRule::compile(load_external_game_spec("guandan_108")).unwrap();
+        let dice_rule =
+            CompiledRule::compile(load_external_game_spec("dice_cup_clash_36")).unwrap();
+        let grid_rule =
+            CompiledRule::compile(load_external_game_spec("spatial_grid_line_36")).unwrap();
+        assert!(gd_rule.gpu_compatible);
+        assert!(dice_rule.gpu_compatible);
+        assert!(grid_rule.gpu_compatible);
+
+        // 1. Dice Cup Game (`dice_cup_clash_36`): 36 6-sided dice, 1-pip universal wild ("飞"), RandomOp table & secret die
+        assert_eq!(dice_rule.total_cards, 36);
+        assert_eq!(dice_rule.num_types, 6);
+        let st_d = new_episode(&dice_rule, 9911);
+        assert_eq!(st_d.wild_mask, 1u128 << 0);
+        assert!((1..=6).contains(&st_d.regs[1]));
+        // 2x ⚅ (id=5) + 2x ⚀ wild (id=0) -> parses as 4-of-a-kind CupBomb (tier >= 1)!
+        let bomb_cands =
+            parse_played_cards(&dice_rule, 0, &st_d.eff_rank, st_d.wild_mask, None, &[(5, 2), (0, 2)]);
+        assert!(bomb_cands.iter().any(|a| a.declared_tier >= 1));
+
+        let mut scratch = Vec::new();
+        for ep in 0..32u64 {
+            let s0 = new_episode(&dice_rule, 51000 + ep);
+            let mut rng = FastRng::from_seed(61000 + ep);
+            let (steps, fin) = rollout_to_end(&dice_rule, s0, &mut rng, &mut scratch);
+            assert!(steps > 0 && fin.is_terminal());
+            assert!(fin.verify_conservation(&dice_rule.expected_type_counts));
+            let net_sum: i64 = fin.money.net_delta[..3].iter().sum();
+            assert_eq!(net_sum + fin.money.rake_collected, 0);
+        }
+
+        // 2. 2D 6x6 Spatial Board Line Game (`spatial_grid_line_36`): 4 directions + 2x2 center square + zero edge wrap!
+        assert_eq!(grid_rule.total_cards, 36);
+        assert_eq!(grid_rule.num_types, 36);
+        let cell = |lbl: &str| -> u8 {
+            grid_rule.spec.cards.iter().find(|c| c.label == lbl).unwrap().id
+        };
+        let st_g = new_episode(&grid_rule, 7722);
+        // Horizontal 4-line: A1-A2-A3-A4 (bucket 2)
+        let horiz = parse_played_cards(
+            &grid_rule,
+            0,
+            &st_g.eff_rank,
+            0,
+            None,
+            &[(cell("A1"), 1), (cell("A2"), 1), (cell("A3"), 1), (cell("A4"), 1)],
+        );
+        assert!(horiz.iter().any(|a| a.macro_bucket == 2 && a.declared_tier == 1));
+        // Vertical 4-line: A3-B3-C3-D3 (bucket 3)
+        let vert = parse_played_cards(
+            &grid_rule,
+            0,
+            &st_g.eff_rank,
+            0,
+            None,
+            &[(cell("A3"), 1), (cell("B3"), 1), (cell("C3"), 1), (cell("D3"), 1)],
+        );
+        assert!(vert.iter().any(|a| a.macro_bucket == 3 && a.declared_tier == 1));
+        // Main diagonal `\` 4-line: A1-B2-C3-D4 (bucket 4)
+        let mdiag = parse_played_cards(
+            &grid_rule,
+            0,
+            &st_g.eff_rank,
+            0,
+            None,
+            &[(cell("A1"), 1), (cell("B2"), 1), (cell("C3"), 1), (cell("D4"), 1)],
+        );
+        assert!(mdiag.iter().any(|a| a.macro_bucket == 4 && a.declared_tier == 1));
+        // Anti-diagonal `/` 4-line: A4-B3-C2-D1 (bucket 5)
+        let adiag = parse_played_cards(
+            &grid_rule,
+            0,
+            &st_g.eff_rank,
+            0,
+            None,
+            &[(cell("A4"), 1), (cell("B3"), 1), (cell("C2"), 1), (cell("D1"), 1)],
+        );
+        assert!(adiag.iter().any(|a| a.macro_bucket == 5 && a.declared_tier == 1));
+        // Center 2x2 fortress square: C3-C4-D3-D4 (bucket 6, tier 2)
+        let sq = parse_played_cards(
+            &grid_rule,
+            0,
+            &st_g.eff_rank,
+            0,
+            None,
+            &[(cell("C3"), 1), (cell("C4"), 1), (cell("D3"), 1), (cell("D4"), 1)],
+        );
+        assert!(sq.iter().any(|a| a.macro_bucket == 6 && a.declared_tier == 2));
+        // Row-boundary non-wraparound invariant: A5-A6-B1 must NEVER match any line!
+        let wrap = parse_played_cards(
+            &grid_rule,
+            0,
+            &st_g.eff_rank,
+            0,
+            None,
+            &[(cell("A5"), 1), (cell("A6"), 1), (cell("B1"), 1)],
+        );
+        assert!(wrap.is_empty(), "Off-board sentinel stride must reject row wraparound!");
+
+        let perm = SymmetryPermuter::from_seed(&grid_rule, 7722, true);
+        let mut acts = Vec::new();
+        legal_actions(&grid_rule, &st_g, &mut acts);
+        let enc = encode_episode_observation(&grid_rule, &st_g, &[], &acts, Some(0), &perm, Some(2048));
+        assert!(enc.sequence_tokens.iter().all(|&t| t < VOCAB_SIZE));
+
+        for ep in 0..32u64 {
+            let s0 = new_episode(&grid_rule, 81000 + ep);
+            let mut rng = FastRng::from_seed(91000 + ep);
+            let (steps, fin) = rollout_to_end(&grid_rule, s0, &mut rng, &mut scratch);
+            assert!(steps > 0 && fin.is_terminal());
+            assert!(fin.verify_conservation(&grid_rule.expected_type_counts));
+            let net_sum: i64 = fin.money.net_delta[..4].iter().sum();
+            assert_eq!(net_sum + fin.money.rake_collected, 0);
+        }
     }
 }

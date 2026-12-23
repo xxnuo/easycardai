@@ -38,6 +38,13 @@ struct GpuRuleHeader {
     batch_episodes: u32,
     base_seed_lo: u32,
     base_seed_hi: u32,
+
+    num_cfg_blocks: u32,
+    prior_order_len: u32,
+    pad_cfg0: u32,
+    pad_cfg1: u32,
+
+    cfg_ops: array<vec4<i32>, 32>,
 }
 
 struct GpuCardMeta {
@@ -95,6 +102,48 @@ fn add_hand_count(hands: ptr<function, array<u32, 128>>, seat: u32, tid: u32, de
     let nxt = u32(max(0, cur + delta)) & 0xFFu;
     let clear_mask = ~(0xFFu << shift);
     (*hands)[idx] = ((*hands)[idx] & clear_mask) | (nxt << shift);
+}
+
+fn gpu_resolve_sr(code: i32, cur_s: u32, piv_s: u32, n_seats: u32) -> u32 {
+    if (code == 10) { return cur_s % n_seats; }
+    if (code == 11) { return piv_s % n_seats; }
+    return u32(clamp(code, 0, i32(n_seats) - 1));
+}
+
+fn gpu_eval_cs(cs: i32, s: u32, regs: ptr<function, array<i32, 16>>, sregs: ptr<function, array<i32, 32>>) -> u32 {
+    if (cs >= 200) { return u32(clamp((*sregs)[s * 8u + u32(min(7, cs - 200))], 0, 64)); }
+    if (cs >= 100) { return u32(clamp((*regs)[u32(min(15, cs - 100))], 0, 64)); }
+    return u32(clamp(cs, 0, 64));
+}
+
+fn gpu_pick_and_move_k(
+    src_h: ptr<function, array<u32, 128>>,
+    src_s: u32,
+    dst_h: ptr<function, array<u32, 128>>,
+    dst_s: u32,
+    k: u32,
+    num_types: u32,
+    rng: ptr<function, vec2<u32>>
+) -> u32 {
+    var moved = 0u;
+    for (var pick_i = 0u; pick_i < k; pick_i = pick_i + 1u) {
+        var chosen: i32 = -1;
+        var seen = 0u;
+        for (var t = 0u; t < num_types; t = t + 1u) {
+            let c = get_hand_count(src_h, src_s, t);
+            if (c > 0u) {
+                seen = seen + c;
+                if (rng_bounded(rng, seen) < c) {
+                    chosen = i32(t);
+                }
+            }
+        }
+        if (chosen < 0) { break; }
+        add_hand_count(src_h, src_s, u32(chosen), -1);
+        add_hand_count(dst_h, dst_s, u32(chosen), 1);
+        moved = moved + 1u;
+    }
+    return moved;
 }
 
 // Single-edge bilateral `Money` transfer enforcing max_payout, bankruptcy floor, and own-money win cap!
@@ -373,7 +422,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // 2. Deal & Optional All-Pass Redeal Loop
     var deck: array<u32, 384>;
     var hands: array<u32, 128>;
+    var tmp_hands: array<u32, 128>;
     var hand_totals = array<u32, 4>(0u, 0u, 0u, 0u);
+    var tmp_totals = array<u32, 4>(0u, 0u, 0u, 0u);
+    var regs: array<i32, 16>;
+    var seat_regs: array<i32, 32>;
     var team_id = array<u32, 4>(0u, 1u, 2u, 3u);
     var leader = 0u;
     var mult = 1u;
@@ -382,75 +435,158 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var redeals = 0u;
 
     loop {
-        for (var i = 0u; i < tot; i = i + 1u) {
-            deck[i] = deck_template[i];
-        }
+        for (var i = 0u; i < tot; i = i + 1u) { deck[i] = deck_template[i]; }
         for (var i = tot - 1u; i > 0u; i = i - 1u) {
             let j = rng_bounded(&rng, i + 1u);
-            let tmp = deck[i];
-            deck[i] = deck[j];
-            deck[j] = tmp;
+            let tmp = deck[i]; deck[i] = deck[j]; deck[j] = tmp;
         }
-        for (var k = 0u; k < 128u; k = k + 1u) {
-            hands[k] = 0u;
-        }
+        for (var k = 0u; k < 128u; k = k + 1u) { hands[k] = 0u; tmp_hands[k] = 0u; }
+        for (var r = 0u; r < 16u; r = r + 1u) { regs[r] = 0; }
+        for (var sr = 0u; sr < 32u; sr = sr + 1u) { seat_regs[sr] = 0; }
         for (var s = 0u; s < 4u; s = s + 1u) {
-            hand_totals[s] = 0u;
+            hand_totals[s] = 0u; tmp_totals[s] = 0u;
             team_id[s] = select(s, s & 1u, rule.partition_mode == 1u);
         }
         cur = 0u;
         for (var s = 0u; s < n_seats; s = s + 1u) {
             for (var c = 0u; c < rule.deal_per_seat; c = c + 1u) {
                 if (cur < tot) {
-                    let tid = deck[cur];
-                    add_hand_count(&hands, s, tid, 1);
+                    add_hand_count(&hands, s, deck[cur], 1);
                     hand_totals[s] = hand_totals[s] + 1u;
                     cur = cur + 1u;
                 }
             }
         }
         leader = rng_bounded(&rng, n_seats);
-        if (rule.has_auction == 0u) {
-            break;
-        }
 
-        var best_bid = 0u;
-        var has_bidder = false;
-        var winner = leader;
-        for (var turn = 0u; turn < n_seats; turn = turn + 1u) {
-            let s = (leader + turn) % n_seats;
-            steps = steps + 1u;
-            if (best_bid < rule.max_level && (rng_next(&rng) & 1u) == 1u) {
-                best_bid = best_bid + 1u;
-                winner = s;
-                has_bidder = true;
-                mult = min(rule.mult_cap, max(mult, best_bid));
+        var pc: i32 = 0;
+        var do_redeal = false;
+        for (var cfg_guard = 0u; cfg_guard < 32u; cfg_guard = cfg_guard + 1u) {
+            if (pc < 0 || u32(pc) >= rule.num_cfg_blocks) { break; }
+            let w0 = rule.cfg_ops[u32(pc) * 2u];
+            let w1 = rule.cfg_ops[u32(pc) * 2u + 1u];
+            let op_t = w0.x;
+            if (op_t == 0) { break; }
+            if (op_t == 1) {
+                let gk = w0.y;
+                var cond = false;
+                if (gk == 0) { cond = i32(rule.prior_order_len) >= w1.x; }
+                else if (gk == 1) { cond = regs[u32(clamp(w1.x, 0, 15))] >= w1.y; }
+                else if (gk == 2) { let gs = gpu_resolve_sr(w1.x, leader, leader, n_seats); cond = seat_regs[gs * 8u + u32(clamp(w1.y, 0, 7))] >= w1.z; }
+                else if (gk == 3) { cond = team_id[gpu_resolve_sr(w1.x, leader, leader, n_seats)] == team_id[gpu_resolve_sr(w1.y, leader, leader, n_seats)]; }
+                else { let gs = gpu_resolve_sr(w1.x, leader, leader, n_seats); cond = i32(get_hand_count(&hands, gs, u32(max(0, w1.y)))) >= w1.z; }
+                if (cond && w1.w >= 0) { leader = gpu_resolve_sr(w1.w, leader, leader, n_seats); }
+                pc = select(w0.w, w0.z, cond);
+            } else if (op_t == 2) {
+                var best_bid = 0u; var has_bidder = false; var winner = leader;
+                for (var turn = 0u; turn < n_seats; turn = turn + 1u) {
+                    let s = (leader + turn) % n_seats;
+                    steps = steps + 1u;
+                    if (best_bid < u32(max(1, w0.y)) && (rng_next(&rng) & 1u) == 1u) {
+                        best_bid = best_bid + 1u; winner = s; has_bidder = true;
+                        mult = min(rule.mult_cap, max(mult, best_bid));
+                    }
+                }
+                if (!has_bidder && redeals < u32(max(0, w0.z))) { redeals = redeals + 1u; do_redeal = true; break; }
+                leader = winner;
+                if (rule.partition_mode == 2u) {
+                    for (var s = 0u; s < n_seats; s = s + 1u) { team_id[s] = select(1u, 0u, s == leader); }
+                }
+                for (var b = 0u; b < rule.aux0_cards; b = b + 1u) {
+                    if (cur < tot) { add_hand_count(&hands, leader, deck[cur], 1); hand_totals[leader] = hand_totals[leader] + 1u; cur = cur + 1u; }
+                }
+                pc = w0.w;
+            } else if (op_t == 3) {
+                for (var s = 0u; s < n_seats; s = s + 1u) {
+                    steps = steps + 1u;
+                    let max_opt = select(2u, 3u, money_bal[s] >= w0.y);
+                    let pick = rng_bounded(&rng, max_opt);
+                    seat_mult[s] = select(select(1, 2, pick == 1u), 4, pick == 2u);
+                }
+                pc = w0.z;
+            } else if (op_t == 4) {
+                let k_rot = u32(max(1, w0.y));
+                let off = u32(max(1, w0.z));
+                for (var s = 0u; s < n_seats; s = s + 1u) {
+                    steps = steps + 1u;
+                    let mv = gpu_pick_and_move_k(&hands, s, &tmp_hands, s, min(k_rot, hand_totals[s]), rule.num_types, &rng);
+                    hand_totals[s] = hand_totals[s] - mv; tmp_totals[s] = tmp_totals[s] + mv;
+                }
+                for (var s = 0u; s < n_seats; s = s + 1u) {
+                    let dst = (s + off) % n_seats;
+                    for (var t = 0u; t < rule.num_types; t = t + 1u) {
+                        let c = get_hand_count(&tmp_hands, s, t);
+                        if (c > 0u) { add_hand_count(&tmp_hands, s, t, -i32(c)); add_hand_count(&hands, dst, t, i32(c)); hand_totals[dst] = hand_totals[dst] + c; }
+                    }
+                    tmp_totals[s] = 0u;
+                }
+                pc = w0.w;
+            } else if (op_t == 5) {
+                let sk = w0.y; let rg = u32(clamp(w0.z, 0, 15));
+                if (sk == 0) { regs[rg] = w1.y; }
+                else if (sk == 1) { regs[rg] = regs[rg] + w1.y; }
+                else if (sk == 2 || sk == 3) {
+                    let srg = min(7u, rg); let tc = w1.x;
+                    for (var s = 0u; s < n_seats; s = s + 1u) {
+                        var hit = tc == 0;
+                        if (tc >= 100 && tc < 200) { hit = s == gpu_resolve_sr(tc - 100, leader, leader, n_seats); }
+                        else if (tc >= 200) { hit = s != gpu_resolve_sr(tc - 200, leader, leader, n_seats); }
+                        if (hit) {
+                            let idx = s * 8u + srg;
+                            seat_regs[idx] = select(w1.y, seat_regs[idx] + w1.y, sk == 3);
+                        }
+                    }
+                }
+                pc = w0.w;
+            } else if (op_t == 6) {
+                let off_i = w1.x;
+                for (var s = 0u; s < n_seats; s = s + 1u) {
+                    let dst = u32(((i32(s) + off_i) % i32(n_seats) + i32(n_seats)) % i32(n_seats));
+                    for (var t = 0u; t < rule.num_types; t = t + 1u) {
+                        let c = get_hand_count(&tmp_hands, s, t);
+                        if (c > 0u) { add_hand_count(&tmp_hands, s, t, -i32(c)); add_hand_count(&hands, dst, t, i32(c)); hand_totals[dst] = hand_totals[dst] + c; }
+                    }
+                    tmp_totals[s] = 0u;
+                }
+                if (w1.z >= 0) { leader = gpu_resolve_sr(w1.z, leader, leader, n_seats); }
+                pc = w0.w;
+            } else if (op_t == 7) {
+                if (w0.y == 1 || w0.y == 2) {
+                    let span = u32(max(1, w1.z - w1.y + 1));
+                    let rv = w1.y + i32(rng_bounded(&rng, span));
+                    if (w0.y == 1) { regs[u32(clamp(w0.z, 0, 15))] = rv; }
+                    else { let gs = gpu_resolve_sr(w1.x, leader, leader, n_seats); seat_regs[gs * 8u + u32(clamp(w0.z, 0, 7))] = rv; }
+                }
+                pc = w0.w;
+            } else if (op_t == 8) {
+                if (w0.y == 1) {
+                    for (var s = 0u; s < n_seats; s = s + 1u) {
+                        steps = steps + 1u;
+                        let lo = min(hand_totals[s], gpu_eval_cs(w0.z, s, &regs, &seat_regs));
+                        let hi = clamp(gpu_eval_cs(w1.x, s, &regs, &seat_regs), lo, hand_totals[s]);
+                        let k_sel = lo + rng_bounded(&rng, (hi - lo) + 1u);
+                        let mv = gpu_pick_and_move_k(&hands, s, &tmp_hands, s, k_sel, rule.num_types, &rng);
+                        hand_totals[s] = hand_totals[s] - mv; tmp_totals[s] = tmp_totals[s] + mv;
+                    }
+                } else {
+                    let src_s = gpu_resolve_sr(w1.y, leader, leader, n_seats);
+                    let dst_s = gpu_resolve_sr(w1.z, leader, leader, n_seats);
+                    steps = steps + 1u;
+                    let lo = min(hand_totals[src_s], gpu_eval_cs(w0.z, src_s, &regs, &seat_regs));
+                    let hi = clamp(gpu_eval_cs(w1.x, src_s, &regs, &seat_regs), lo, hand_totals[src_s]);
+                    let k_sel = lo + rng_bounded(&rng, (hi - lo) + 1u);
+                    if (src_s != dst_s) {
+                        let mv = gpu_pick_and_move_k(&hands, src_s, &hands, dst_s, k_sel, rule.num_types, &rng);
+                        hand_totals[src_s] = hand_totals[src_s] - mv; hand_totals[dst_s] = hand_totals[dst_s] + mv;
+                    }
+                    if (w1.w >= 0) { leader = gpu_resolve_sr(w1.w, leader, leader, n_seats); }
+                }
+                pc = w0.w;
+            } else {
+                break;
             }
         }
-        if (!has_bidder && redeals < rule.redeal_max) {
-            redeals = redeals + 1u;
-            continue;
-        }
-        leader = winner;
-        for (var s = 0u; s < n_seats; s = s + 1u) {
-            team_id[s] = select(1u, 0u, s == leader);
-        }
-        for (var b = 0u; b < rule.aux0_cards; b = b + 1u) {
-            if (cur < tot) {
-                let tid = deck[cur];
-                add_hand_count(&hands, leader, tid, 1);
-                hand_totals[leader] = hand_totals[leader] + 1u;
-                cur = cur + 1u;
-            }
-        }
-        if (rule.high_scale_min_money >= 0) {
-            for (var s = 0u; s < n_seats; s = s + 1u) {
-                steps = steps + 1u;
-                let max_opt = select(2u, 3u, money_bal[s] >= rule.high_scale_min_money);
-                let pick = rng_bounded(&rng, max_opt);
-                seat_mult[s] = select(select(1, 2, pick == 1u), 4, pick == 2u);
-            }
-        }
+        if (do_redeal) { continue; }
         break;
     }
 

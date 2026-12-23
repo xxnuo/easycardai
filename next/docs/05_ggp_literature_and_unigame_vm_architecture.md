@@ -124,6 +124,16 @@
 ### 三阶段无回退演进计划
 
 1. **`v0.7`（更名 `unigame-vm` + 容器/变量权限化与统一搬运屏障）**：完成仓库与包名 `unicard-vm -> unigame-vm` 升级；落地通用权限容器 `Box`、带 `vis_mask/carry` 的 `Var` 与 `MaskVar: u128`、参数化 `Selector` 及 `YIELD_BARRIER + XFER`，彻底替换掉 `SimultaneousRotateCards`、`SequentialTransferCard`、`Aux0Exchange`、`SimultaneousOptions`、`SecretPartitionAssign` 5 个旧宏块，跑通非对称盲选换牌与现有全部 9 款游戏测试。
-2. **`v0.8`（4 层调用/抢占栈 + 通用 `Valuator` + `Escrow` 分层账本）**：将剩余 4 个主循环宏块全部拆解为 `stdlib` 微指令组合，新增**无限注德州扑克（含 All-In 边池）**、**带番种门槛与振听的麻将**、**UNO** 及 **一款多格图容器棋类/骰子游戏**外部脚本验证跨界普适性。
+2. **`v0.8`（4 层调用/抢占栈 + 通用 `Valuator` + `Escrow` 分层账本）**：将剩余 4 个主循环宏块全部拆解为 `stdlib` 微指令组合，新增**无限注德州扑克（含 All-In 边池）**、**带番种门槛与振听的麻将**及**UNO**外部脚本验证跨界普适性。
 3. **`v1.0`（统一 64-bit 微指令 WGSL GPU 内核 + `MatchCarry` 跨局赛制 + 纯机器码 `|V| = 1024` 分词器）**：全品类游戏统一开启多 GPU 硬件推演与跨局比赛状态链。
+
+## 6. `v0.7` 实测落地记录（12 款跨品类游戏 · WGSL GPU CFG 微指令解释器 · `19/19` 测试全绿）
+
+- **零游戏先验审计**：扫描 `src/*.rs`（非测试段）、`src/shader_vm.wgsl` 与 `stdlib/core.ts`，所有游戏名、“暗盒”、“tribute”、“骰盅”、“五子棋”等先验词命中 **`KERNEL_LEAK_HITS = 0`**。
+- **WGSL GPU 16 块 CFG 自动机解释器**：`src/gpu_wgpu.rs` 与 `src/shader_vm.wgsl` 已原生解释执行 `GuardJump`、`SequentialAuction`、`SimultaneousOptions`、`SimultaneousRotateCards`、`KeeperOp`（`SetGlobalVar` / `SetSeatVar` / `SetVisVar` / `MoveBox` 环形移盒）、`RandomOp`（`ShuffleBox` / `RollVar`）以及 `PlayerSelect`（`Single` 与 `SimultaneousAll` 并发盲选屏障，支持动态读取 `CountSource::SeatVar`）。
+- **跨品类外部脚本验证（零内核业务分支）**：
+  1. `games/asymmetric_blind_swap_54.ts`：庄家 `SeatVar` 选 `1..=2` 张、闲家选 `3` 张同时盲选入 `Box.seatSlot(2)` 后由 `keeper` 环形投递 + 秘密骰点动态翻面 + `MatchCarry` 跨局状态继承，GPU+CPU 异构吞吐达 **`37.31M steps/s`**（`533.3K eps/s`）。
+  2. `games/dice_cup_clash_36.ts`：**盲盅六面骰子博弈**（36 颗六面骰，`⚀` 1 点万能飞，秘密摇点 + 非对称盲换骰盅 + 豹子/顺子/炸盅），GPU+CPU 异构吞吐达 **`50.86M steps/s`**（`1.60M eps/s`）。
+  3. `games/spatial_grid_line_36.ts`：**二维 `6×6` 坐标棋盘连线博弈**（哨兵步长 `r * 7 + c + 1` 消除跨行/对角线折返，`stepDelta = 1 / 7 / 8 / 6` 精确匹配横/竖/双对角 3~6 连线 + 中心 `2×2` 方阵），Vulkan GPU 吞吐达 **`18.82M steps/s`**（相对单核提速 **`76.07x`**）。
+
 

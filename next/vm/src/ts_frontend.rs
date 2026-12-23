@@ -19,7 +19,80 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use boa_engine::module::{ModuleLoader, ModuleRequest, Referrer};
-use boa_engine::{js_string, Context, JsNativeError, JsResult, Module, Source as BoaSource};
+use boa_engine::vm::RuntimeLimits;
+use boa_engine::{js_string, Context, JsError, JsNativeError, JsResult, Module, Source as BoaSource};
+
+/// Hard sandbox limits for compile-time TypeScript evaluation (prevents runaway loops/recursion in AI-authored rules).
+pub const TS_MAX_LOOP_ITERATIONS: u64 = 500_000;
+pub const TS_MAX_RECURSION_DEPTH: usize = 128;
+pub const TS_MAX_STACK_SIZE: usize = 4_096;
+pub const TS_MAX_BACKTRACE_FRAMES: usize = 32;
+
+/// Converts a 0-based UTF-8 byte offset in `src` into 1-based `(line, column, line_text)`.
+fn byte_offset_to_line_col(src: &str, byte_offset: u32) -> (usize, usize, &str) {
+    let clamped = (byte_offset as usize).min(src.len());
+    let mut line_start = 0usize;
+    let mut line_no = 1usize;
+    for (idx, b) in src.bytes().enumerate() {
+        if idx >= clamped {
+            break;
+        }
+        if b == b'\n' {
+            line_no += 1;
+            line_start = idx + 1;
+        }
+    }
+    let line_end = src[line_start..]
+        .find('\n')
+        .map(|rel| line_start + rel)
+        .unwrap_or(src.len());
+    let col_no = src[line_start..clamped.max(line_start)].chars().count() + 1;
+    let line_text = src[line_start..line_end].trim_end_matches('\r');
+    (line_no, col_no, line_text)
+}
+
+/// Formats an Oxc diagnostic detail with exact `file:line:col` and offending source line snippet.
+fn format_span_diagnostic(
+    src: &str,
+    display: &str,
+    message: &str,
+    offset: Option<u32>,
+    label: Option<&str>,
+    help: Option<&str>,
+) -> String {
+    let mut out = if let Some(off) = offset {
+        let (line, col, snippet) = byte_offset_to_line_col(src, off);
+        let mut s = format!("{}:{}:{}: {}", display, line, col, message);
+        if let Some(lbl) = label {
+            if !lbl.is_empty() {
+                s.push_str(&format!(" ({})", lbl));
+            }
+        }
+        s.push_str(&format!("\n  {} | {}", line, snippet));
+        s
+    } else {
+        format!("{}: {}", display, message)
+    };
+    if let Some(h) = help {
+        if !h.is_empty() {
+            out.push_str(&format!("\n  help: {}", h));
+        }
+    }
+    out
+}
+
+/// Formats a Boa `JsError` extracting native/thrown `Error.message` alongside shadow-stack trace frames.
+fn format_boa_error(err: &JsError, ctx: &mut Context) -> String {
+    let raw = err.to_string();
+    if let Ok(native) = err.try_native(ctx) {
+        let native_str = native.to_string();
+        if let Some(trace_idx) = raw.find("\n    at ") {
+            return format!("{}{}", native_str, &raw[trace_idx..]);
+        }
+        return native_str;
+    }
+    raw
+}
 use oxc_allocator::Allocator;
 use oxc_ast::ast::Statement;
 use oxc_codegen::Codegen;
@@ -141,7 +214,21 @@ pub fn transpile_ts_module_to_esm_js(ts_source: &str, filename: &Path) -> Result
 
     let mut parsed = OxcSource::from_str(ts_source, source_type, &allocator).parse();
     if !parsed.diagnostics.is_empty() {
-        let msgs: Vec<String> = parsed.diagnostics.iter().map(|d| d.to_string()).collect();
+        let msgs: Vec<String> = parsed
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let first = d.labels.first();
+                format_span_diagnostic(
+                    ts_source,
+                    &display,
+                    d.message.as_ref(),
+                    first.map(|l| l.offset()),
+                    first.and_then(|l| l.label()),
+                    d.help.as_deref(),
+                )
+            })
+            .collect();
         return Err(format!(
             "TypeScript Syntax Error in {}:\n{}",
             display,
@@ -171,7 +258,21 @@ pub fn transpile_ts_module_to_esm_js(ts_source: &str, filename: &Path) -> Result
         .with_check_syntax_error(true)
         .build(&parsed.program);
     if !sem_ret.diagnostics.is_empty() {
-        let msgs: Vec<String> = sem_ret.diagnostics.iter().map(|d| d.to_string()).collect();
+        let msgs: Vec<String> = sem_ret
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let first = d.labels.first();
+                format_span_diagnostic(
+                    ts_source,
+                    &display,
+                    d.message.as_ref(),
+                    first.map(|l| l.offset()),
+                    first.and_then(|l| l.label()),
+                    d.help.as_deref(),
+                )
+            })
+            .collect();
         return Err(format!(
             "TypeScript Semantic Error in {}:\n{}",
             display,
@@ -184,7 +285,21 @@ pub fn transpile_ts_module_to_esm_js(ts_source: &str, filename: &Path) -> Result
     let tx_ret = Transformer::new(&allocator, filename, &tx_opts)
         .build_with_scoping(scoping, &mut parsed.program);
     if !tx_ret.diagnostics.is_empty() {
-        let msgs: Vec<String> = tx_ret.diagnostics.iter().map(|d| d.to_string()).collect();
+        let msgs: Vec<String> = tx_ret
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let first = d.labels.first();
+                format_span_diagnostic(
+                    ts_source,
+                    &display,
+                    d.message.as_ref(),
+                    first.map(|l| l.offset()),
+                    first.and_then(|l| l.label()),
+                    d.help.as_deref(),
+                )
+            })
+            .collect();
         return Err(format!(
             "TypeScript Transform Error in {}:\n{}",
             display,
@@ -280,25 +395,32 @@ pub fn eval_ts_source_to_rule_spec(
         .build()
         .map_err(|e| format!("Failed initializing Boa context: {}", e))?;
 
+    let mut limits = RuntimeLimits::default();
+    limits.set_loop_iteration_limit(TS_MAX_LOOP_ITERATIONS);
+    limits.set_recursion_limit(TS_MAX_RECURSION_DEPTH);
+    limits.set_stack_size_limit(TS_MAX_STACK_SIZE);
+    limits.set_backtrace_limit(TS_MAX_BACKTRACE_FRAMES);
+    ctx.set_runtime_limits(limits);
+
     let boa_src = BoaSource::from_bytes(esm_js.as_bytes()).with_path(virtual_entry_path);
     let entry_mod = Module::parse(boa_src, None, &mut ctx).map_err(|e| {
+        let detail = format_boa_error(&e, &mut ctx);
         format!(
             "ES Module Parse Error in {}: {}",
             virtual_entry_path.display(),
-            e
+            detail
         )
     })?;
 
-    entry_mod
-        .load_link_evaluate(&mut ctx)
-        .await_blocking(&mut ctx)
-        .map_err(|e| {
-            format!(
-                "TypeScript Module Evaluation Error in {}: {}",
-                virtual_entry_path.display(),
-                e
-            )
-        })?;
+    let eval_res = entry_mod.load_link_evaluate(&mut ctx).await_blocking(&mut ctx);
+    if let Err(e) = eval_res {
+        let detail = format_boa_error(&e, &mut ctx);
+        return Err(format!(
+            "TypeScript Module Evaluation Error in {}: {}",
+            virtual_entry_path.display(),
+            detail
+        ));
+    }
 
     let default_val = entry_mod
         .get_value(js_string!("default"), &mut ctx)
@@ -371,4 +493,61 @@ pub fn compile_rule_source(ts_or_json: &str, virtual_name: &str) -> Result<Compi
     let virtual_path = base_games_dir.join(fname);
     let spec = eval_ts_source_to_rule_spec(ts_or_json, &virtual_path, &ws_root)?;
     CompiledRule::compile(spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ts_sandbox_halts_infinite_loop_and_recursion() {
+        let loop_ts = r#"
+            let acc = 0;
+            while (true) { acc += 1; }
+            export default { acc };
+        "#;
+        let err = compile_rule_source(loop_ts, "inf_loop.ts").unwrap_err();
+        assert!(
+            err.to_lowercase().contains("loop") || err.to_lowercase().contains("iteration"),
+            "Expected loop iteration limit error, got: {}",
+            err
+        );
+
+        let rec_ts = r#"
+            function dive(n: number): number { return dive(n + 1) + 1; }
+            export default { x: dive(0) };
+        "#;
+        let rec_err = compile_rule_source(rec_ts, "inf_rec.ts").unwrap_err();
+        let rec_low = rec_err.to_lowercase();
+        assert!(
+            rec_low.contains("recursive")
+                || rec_low.contains("recursion")
+                || rec_low.contains("runtimelimiterror"),
+            "Expected recursion limit error, got: {}",
+            rec_err
+        );
+    }
+
+    #[test]
+    fn test_ts_diagnostics_report_exact_line_col_and_stack() {
+        let bad_syntax = "const ok = 1;\nconst ok2 = 2;\nconst broken = ;\nexport default {};\n";
+        let syn_err = compile_rule_source(bad_syntax, "bad_syntax.ts").unwrap_err();
+        assert!(
+            syn_err.contains("bad_syntax.ts:3:16") && syn_err.contains("3 | const broken = ;"),
+            "Expected exact line:col + snippet in syntax error, got: {}",
+            syn_err
+        );
+
+        let bad_assert = r#"
+            import { Cards } from "../stdlib";
+            const deck = Cards.suitlessPoker({ copies: 99 });
+            export default { deck };
+        "#;
+        let assert_err = compile_rule_source(bad_assert, "bad_assert.ts").unwrap_err();
+        assert!(
+            assert_err.contains("copies") && assert_err.contains("at "),
+            "Expected assertion message + stack frame in eval error, got: {}",
+            assert_err
+        );
+    }
 }

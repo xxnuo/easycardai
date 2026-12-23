@@ -289,26 +289,31 @@ pub fn format_card_pairs(rule: &CompiledRule, pairs: &[(u8, u8)]) -> String {
 
 pub fn format_action_human(rule: &CompiledRule, a: &VmAction) -> String {
     let cards = format_card_pairs(rule, &a.pairs[..(a.num_pairs as usize)]);
+    let tgt_suffix = if a.target_seat >= 0 {
+        format!(" -> Seat {}", a.target_seat)
+    } else {
+        String::new()
+    };
     match a.op {
         ActionOp::Pass => "PASS (放弃/过)".to_string(),
         ActionOp::SelectOption => {
             if a.declared_tier > 0 {
-                format!("SelectOption(val={}, expose_zone=true, x{})", a.param, a.declared_key.max(1))
+                format!("SelectOption(val={}, expose_zone=true, x{}){}", a.param, a.declared_key.max(1), tgt_suffix)
             } else {
-                format!("SelectOption(val={})", a.param)
+                format!("SelectOption(val={}){}", a.param, tgt_suffix)
             }
         }
-        ActionOp::TransferCards => format!("TransferCards [{}]", cards),
+        ActionOp::TransferCards => format!("TransferCards [{}]{}", cards, tgt_suffix),
         ActionOp::EmitSubset => {
             if a.declared_tier > 0 {
                 format!(
-                    "EmitSubset [Tier {}] {} (key={})",
-                    a.declared_tier, cards, a.declared_key
+                    "EmitSubset [Tier {}] {}{} (key={})",
+                    a.declared_tier, cards, tgt_suffix, a.declared_key
                 )
             } else {
                 format!(
-                    "EmitSubset {} (key={}, bucket={})",
-                    cards, a.declared_key, a.macro_bucket
+                    "EmitSubset {}{} (key={}, bucket={})",
+                    cards, tgt_suffix, a.declared_key, a.macro_bucket
                 )
             }
         }

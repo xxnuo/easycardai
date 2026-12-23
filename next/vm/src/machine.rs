@@ -157,10 +157,7 @@ fn deal_and_reset_zones(rule: &CompiledRule, st: &mut VmState, rng: &mut FastRng
         }
     }
 
-    for tid in 0..rule.num_types {
-        st.eff_rank[tid] = rule.compute_static_eff_rank(tid, &st.regs);
-    }
-    st.wild_mask = rule.compute_base_wild_mask(&st.regs);
+    refresh_dynamic_attrs(rule, st);
 
     if let MarkerWildSpec::RevealSourceTopMatchRank {
         cyclic_next,
@@ -288,6 +285,43 @@ fn move_cards_by_type(
             count -= 1;
         }
     }
+}
+
+#[inline(always)]
+pub fn refresh_dynamic_attrs(rule: &CompiledRule, st: &mut VmState) {
+    for tid in 0..rule.num_types {
+        let (eg, er) = rule.compute_dynamic_group_and_rank(tid, &st.regs);
+        st.eff_group[tid] = eg;
+        st.eff_rank[tid] = er;
+    }
+    st.wild_mask = rule.compute_base_wild_mask(&st.regs);
+}
+
+#[inline(always)]
+pub fn move_inst_direct_public(st: &mut VmState, idx: usize, dst_zone: u8, or_known_mask: u16) {
+    move_inst_direct(st, idx, dst_zone, or_known_mask);
+}
+
+#[inline(always)]
+pub fn expose_zone_to_mask_public(st: &mut VmState, zone: u8, viewer_mask: u16) {
+    expose_zone_to_mask(st, zone, viewer_mask);
+}
+
+#[inline(always)]
+pub fn move_cards_by_type_public(
+    st: &mut VmState,
+    src_zone: u8,
+    dst_zone: u8,
+    tid: u8,
+    count: u8,
+    or_known_mask: u16,
+) {
+    move_cards_by_type(st, src_zone, dst_zone, tid, count, or_known_mask);
+}
+
+#[inline(always)]
+pub fn enter_block_public(rule: &CompiledRule, st: &mut VmState, target_pc: u8) {
+    enter_block(rule, st, target_pc);
 }
 
 #[inline(always)]
@@ -431,7 +465,35 @@ fn enter_block(rule: &CompiledRule, st: &mut VmState, mut target_pc: u8) {
                 st.current_seat = 0;
                 return;
             }
-            BlockKind::SubsetCompareLoop { .. } => {
+            BlockKind::SecretPartitionAssign { mode, .. } => {
+                crate::machine_trick::exec_secret_partition_assign(rule, st, mode);
+                target_pc = e_then;
+                hops += 1;
+            }
+            BlockKind::Aux0Exchange { .. } => {
+                crate::machine_trick::enter_aux0_exchange(st);
+                return;
+            }
+            BlockKind::SubsetCompareLoop {
+                locked_card_ids,
+                reveal_partition_on_emit_ids,
+                ..
+            } => {
+                let mut lmask = 0u128;
+                for &id in locked_card_ids {
+                    if (id as usize) < MAX_TYPES {
+                        lmask |= 1u128 << id;
+                    }
+                }
+                let mut rmask = 0u128;
+                for &id in reveal_partition_on_emit_ids {
+                    if (id as usize) < MAX_TYPES {
+                        rmask |= 1u128 << id;
+                    }
+                }
+                st.locked_mask = lmask;
+                st.reveal_emit_mask = rmask;
+                st.opposite_tried = false;
                 st.pending_mode = PendingMode::Sequential;
                 st.current_seat = st.pivot_seat;
                 st.mem_slots[MEM_ACTIVE_SUBSET] = MemPlaySlot::default();
@@ -443,6 +505,29 @@ fn enter_block(rule: &CompiledRule, st: &mut VmState, mut target_pc: u8) {
                 st.current_seat = st.pivot_seat;
                 st.interrupt_pending_mask = 0;
                 st.drawn_this_turn = false;
+                return;
+            }
+            BlockKind::TrickFollowLoop { .. } => {
+                crate::machine_trick::enter_trick_follow(st);
+                return;
+            }
+            BlockKind::TargetedRuleLoop {
+                turn_draw_count,
+                dying_rescue_tag,
+                bounty_draw_on_group1_elim,
+                wipe_pivot_on_group0_elim,
+                unit_stake,
+                ..
+            } => {
+                crate::machine_targeted::enter_targeted_loop(
+                    rule,
+                    st,
+                    *turn_draw_count,
+                    *dying_rescue_tag,
+                    *bounty_draw_on_group1_elim,
+                    *wipe_pivot_on_group0_elim,
+                    *unit_stake,
+                );
                 return;
             }
         }
@@ -690,6 +775,13 @@ pub fn legal_actions(rule: &CompiledRule, st: &VmState, out: &mut Vec<VmAction>)
                 rule, actor, &st.zone_counts[hz], st.zone_totals[hz], &st.eff_rank,
                 st.wild_mask, Some(&st.mem_slots[MEM_ACTIVE_SUBSET]), *allow_pass, out,
             );
+            if st.locked_mask != 0 && (st.zone_presence[hz] & !st.locked_mask) != 0 {
+                out.retain(|a| {
+                    a.op == ActionOp::Pass
+                        || (0..(a.num_pairs as usize))
+                            .all(|i| (st.locked_mask & (1u128 << a.pairs[i].0)) == 0)
+                });
+            }
             if out.is_empty() && st.mem_slots[MEM_ACTIVE_SUBSET].occupied {
                 out.push(VmAction::empty(ActionOp::Pass, actor));
             }
@@ -783,6 +875,16 @@ pub fn legal_actions(rule: &CompiledRule, st: &VmState, out: &mut Vec<VmAction>)
                     }
                 }
             }
+        }
+        BlockKind::SecretPartitionAssign { .. } => {}
+        BlockKind::Aux0Exchange { .. } => {
+            crate::machine_trick::legal_actions_aux0_exchange(rule, st, out);
+        }
+        BlockKind::TrickFollowLoop { trump_group, .. } => {
+            crate::machine_trick::legal_actions_trick_follow(rule, st, *trump_group, out);
+        }
+        BlockKind::TargetedRuleLoop { .. } => {
+            crate::machine_targeted::legal_actions_targeted_loop(rule, st, out);
         }
     }
 }
@@ -906,9 +1008,11 @@ pub fn step(rule: &CompiledRule, st: &mut VmState, action: VmAction) -> Option<F
                 } else {
                     let winner = if st.auction_winner >= 0 { st.auction_winner as u8 } else { st.pivot_seat };
                     st.pivot_seat = winner;
-                    for s in 0..(st.num_seats as usize) {
-                        st.partition_group[s] = if s as u8 == winner { 0 } else { 1 };
-                        st.partition_known_mask[s] = pub_all;
+                    if rule.spec.partition_mode == PartitionMode::DynamicPivotVsRest {
+                        for s in 0..(st.num_seats as usize) {
+                            st.partition_group[s] = if s as u8 == winner { 0 } else { 1 };
+                            st.partition_known_mask[s] = pub_all;
+                        }
                     }
                     let vis = if *expose_aux0_public { pub_all } else { 1u16 << winner };
                     let dst = zone_seat_private(winner);
@@ -931,7 +1035,16 @@ pub fn step(rule: &CompiledRule, st: &mut VmState, action: VmAction) -> Option<F
             st.barrier_pending_mask &= !(1u16 << actor);
             ev_summary = format!("Seat {} committed scale x{}", actor, action.param.max(1));
         }
-        BlockKind::SubsetCompareLoop { allow_pass, scale_min_tier, collect_staging_score, scale_triggers, termination, transfer } => {
+        BlockKind::SubsetCompareLoop {
+            allow_pass,
+            scale_min_tier,
+            collect_staging_score,
+            scale_triggers,
+            opposite_priority_offset,
+            termination,
+            transfer,
+            ..
+        } => {
             let actor = st.current_seat;
             if action.op == ActionOp::Pass {
                 if !*allow_pass && st.mem_slots[MEM_ACTIVE_SUBSET].occupied && st.mem_slots[MEM_ACTIVE_SUBSET].card_count == 1 && st.mem_slots[MEM_ACTIVE_SUBSET].tier == 0 {
@@ -958,9 +1071,25 @@ pub fn step(rule: &CompiledRule, st: &mut VmState, action: VmAction) -> Option<F
                     }
                     st.mem_slots[MEM_ACTIVE_SUBSET] = MemPlaySlot::default();
                     st.consecutive_passes = 0;
+                    st.opposite_tried = false;
                     st.current_seat = if (st.finished_mask & (1u16 << owner)) != 0 { find_partner_or_next_unfinished(st, owner) } else { owner };
+                } else if st.opposite_tried && st.consecutive_passes == 1 {
+                    let mut nxt = next_unfinished_seat(st, owner);
+                    if nxt == actor {
+                        nxt = next_unfinished_seat(st, actor);
+                    }
+                    st.current_seat = nxt;
                 } else {
-                    st.current_seat = next_unfinished_seat(st, actor);
+                    let mut nxt = next_unfinished_seat(st, actor);
+                    if st.opposite_tried {
+                        if let Some(off) = *opposite_priority_offset {
+                            let opp = (owner + off) % st.num_seats;
+                            if nxt == opp {
+                                nxt = next_unfinished_seat(st, opp);
+                            }
+                        }
+                    }
+                    st.current_seat = nxt;
                 }
             } else {
                 let src = zone_seat_private(actor);
@@ -968,6 +1097,9 @@ pub fn step(rule: &CompiledRule, st: &mut VmState, action: VmAction) -> Option<F
                 for i in 0..(action.num_pairs as usize) {
                     let (tid, cnt) = action.pairs[i];
                     if i == 0 { lead_group = rule.spec.cards[tid as usize].group; }
+                    if (st.reveal_emit_mask & (1u128 << tid)) != 0 {
+                        st.partition_known_mask[actor as usize] = pub_all;
+                    }
                     if *collect_staging_score {
                         st.staging_score_acc += (rule.spec.cards[tid as usize].score as i32) * (cnt as i32);
                     }
@@ -983,7 +1115,19 @@ pub fn step(rule: &CompiledRule, st: &mut VmState, action: VmAction) -> Option<F
                     shape_sig: action.declared_shape, lead_group, card_count: action.total_cards, single_type_id: action.pairs[0].0,
                 };
                 st.consecutive_passes = 0;
+                st.opposite_tried = false;
                 ev_summary = format!("Seat {} EMIT (tier={}, key={}, cards={})", actor, action.declared_tier, action.declared_key, action.total_cards);
+
+                let route_next = |st_ref: &mut VmState, act_seat: u8| -> u8 {
+                    if let Some(off) = *opposite_priority_offset {
+                        let opp = (act_seat + off) % st_ref.num_seats;
+                        if opp != act_seat && (st_ref.finished_mask & (1u16 << opp)) == 0 {
+                            st_ref.opposite_tried = true;
+                            return opp;
+                        }
+                    }
+                    next_unfinished_seat(st_ref, act_seat)
+                };
 
                 let rem_cards = st.zone_totals[src as usize];
                 let thresh = match *termination {
@@ -1010,10 +1154,10 @@ pub fn step(rule: &CompiledRule, st: &mut VmState, action: VmAction) -> Option<F
                         settle_subset_loop_money(rule, st, scale_triggers, *transfer);
                         st.pending_mode = PendingMode::Terminal;
                     } else {
-                        st.current_seat = next_unfinished_seat(st, actor);
+                        st.current_seat = route_next(st, actor);
                     }
                 } else {
-                    st.current_seat = next_unfinished_seat(st, actor);
+                    st.current_seat = route_next(st, actor);
                 }
             }
         }
@@ -1170,6 +1314,28 @@ pub fn step(rule: &CompiledRule, st: &mut VmState, action: VmAction) -> Option<F
                     }
                 }
             }
+        }
+        BlockKind::SecretPartitionAssign { .. } => {}
+        BlockKind::Aux0Exchange { deposit_count, set_group_reg_from_last, .. } => {
+            ev_summary = crate::machine_trick::step_aux0_exchange(
+                rule, st, action, *deposit_count, *set_group_reg_from_last, next_pc, &mut ev_cards,
+            );
+        }
+        BlockKind::TrickFollowLoop {
+            trump_group, aux0_mult_single, aux0_mult_pair, non_pivot_target_score, score_step, unit_stake,
+        } => {
+            ev_summary = crate::machine_trick::step_trick_follow(
+                rule, st, action, *trump_group, *aux0_mult_single, *aux0_mult_pair,
+                *non_pivot_target_score, *score_step, *unit_stake, &mut ev_cards,
+            );
+        }
+        BlockKind::TargetedRuleLoop {
+            turn_draw_count, dying_rescue_tag, bounty_draw_on_group1_elim, wipe_pivot_on_group0_elim, unit_stake, ..
+        } => {
+            ev_summary = crate::machine_targeted::step_targeted_loop(
+                rule, st, action, *turn_draw_count, *dying_rescue_tag,
+                *bounty_draw_on_group1_elim, *wipe_pivot_on_group0_elim, *unit_stake, &mut ev_cards,
+            );
         }
     }
 

@@ -50,6 +50,9 @@ pub struct RuleSpec {
     /// Dynamic runtime rank remapping over `Card` attributes / registers.
     #[serde(default)]
     pub rank_remap: RankRemap,
+    /// Dynamic runtime group merging & rank elevation over `Card` attributes / registers.
+    #[serde(default)]
+    pub group_remap: GroupRemap,
     /// Citizen 4a: Multiset subset extraction & partial-order comparison operators.
     #[serde(default)]
     pub subset_patterns: Vec<SubsetPatternSpec>,
@@ -105,6 +108,28 @@ pub enum RankRemap {
     #[default]
     None,
     MatchRankReg { reg: u8, mapped_rank: i16 },
+}
+
+/// Dynamic runtime `eff_group` merging & hierarchical `eff_rank` elevation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub enum GroupRemap {
+    #[default]
+    None,
+    MergeToTarget {
+        target_group: i16,
+        #[serde(default)]
+        match_group_reg: Option<u8>,
+        #[serde(default)]
+        match_rank_reg: Option<u8>,
+        #[serde(default)]
+        fixed_ranks: Vec<i16>,
+        #[serde(default)]
+        group_rank_boost: i16,
+        #[serde(default)]
+        fixed_rank_base: i16,
+        #[serde(default)]
+        level_rank_base: i16,
+    },
 }
 
 /// Optional episode-opening random `Marker` card reveal driving wildcard activation.
@@ -311,6 +336,99 @@ pub enum LoopTransferSpec {
     },
 }
 
+/// Secret partition assignment mode for `BlockKind::SecretPartitionAssign`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SecretAssignMode {
+    ByCardHolders {
+        pivot_card: u8,
+        ally_card: u8,
+        #[serde(default = "default_i32_two")]
+        solo_stake_scale: i32,
+    },
+    ShuffledRoles {
+        pivot_public: bool,
+        role_groups: Vec<u8>,
+        #[serde(default)]
+        pivot_init_seat_regs: Vec<(u8, i32)>,
+        #[serde(default)]
+        other_init_seat_regs: Vec<(u8, i32)>,
+    },
+}
+
+/// Pure declarative card behavior opcode for `BlockKind::TargetedRuleLoop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CardBehaviorKind {
+    LimitedStrike {
+        rate_limit: u8,
+        blocked_by_defense2_groups_mask: u16,
+        prompt_tag: u8,
+        delta_reg0: i16,
+    },
+    ResponseOnly {
+        response_tag: u8,
+    },
+    RestoreReg0 {
+        delta_reg0: i16,
+        rescue_tag: u8,
+    },
+    InstallPersistentSlot {
+        slot_id: u8,
+        reg_idx: u8,
+        reg_val: i16,
+        unlimited_rate: bool,
+    },
+    DrawCards {
+        count: u8,
+        counter_tag: u8,
+    },
+    ExtractFromTarget {
+        max_distance: u8,
+        take_to_actor: bool,
+        counter_tag: u8,
+    },
+    AlternatingContest {
+        prompt_tag: u8,
+        delta_reg0: i16,
+        counter_tag: u8,
+    },
+    BroadcastPromptOthers {
+        prompt_tag: u8,
+        delta_reg0: i16,
+        counter_tag: u8,
+    },
+    BroadcastRestoreAll {
+        delta_reg0: i16,
+        counter_tag: u8,
+    },
+    RevealAndDraftAll {
+        counter_tag: u8,
+    },
+    DelegateSlot0Strike {
+        prompt_tag: u8,
+        delta_reg0: i16,
+        counter_tag: u8,
+    },
+    AttachDelayedFlip {
+        slot_id: u8,
+        self_target: bool,
+        max_distance: u8,
+        trigger_groups_mask: u16,
+        trigger_min_rank: i16,
+        trigger_max_rank: i16,
+        skip_play_phase: bool,
+        trigger_delta_reg0: i16,
+        rotate_on_no_trigger: bool,
+        counter_tag: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardBehaviorRule {
+    pub card_id: u8,
+    pub behavior: CardBehaviorKind,
+}
+
 /// Citizen 5 (`Block`): Labeled Basic-Block node in the VM control-flow graph.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -375,6 +493,20 @@ pub enum BlockKind {
         next_block: String,
     },
 
+    /// Zero-step secret/partial-information partition & per-seat register assignment.
+    SecretPartitionAssign {
+        mode: SecretAssignMode,
+        next_block: String,
+    },
+
+    /// Transfers `Aux[0]` to `PivotSeat` and runs `deposit_count` sequential 1-card deposits back into `Aux[0]`.
+    Aux0Exchange {
+        deposit_count: u8,
+        #[serde(default)]
+        set_group_reg_from_last: Option<u8>,
+        next_block: String,
+    },
+
     /// Sequential subset-comparison & staging-clear loop terminating via `Money.transfer_matrix`.
     SubsetCompareLoop {
         allow_pass: bool,
@@ -384,6 +516,12 @@ pub enum BlockKind {
         collect_staging_score: bool,
         #[serde(default)]
         scale_triggers: Vec<ScaleTriggerSpec>,
+        #[serde(default)]
+        locked_card_ids: Vec<u8>,
+        #[serde(default)]
+        reveal_partition_on_emit_ids: Vec<u8>,
+        #[serde(default)]
+        opposite_priority_offset: Option<u8>,
         termination: LoopTerminationSpec,
         transfer: LoopTransferSpec,
     },
@@ -403,10 +541,53 @@ pub enum BlockKind {
         #[serde(default)]
         source_empty_ready_stake: i64,
     },
+
+    /// Fixed-round trick-following & `eff_group` dominance loop with final `Aux[0]` score multiplier.
+    TrickFollowLoop {
+        trump_group: i16,
+        #[serde(default = "default_i32_two")]
+        aux0_mult_single: i32,
+        #[serde(default = "default_i32_four")]
+        aux0_mult_pair: i32,
+        non_pivot_target_score: i32,
+        #[serde(default = "default_score_step")]
+        score_step: i32,
+        unit_stake: i64,
+    },
+
+    /// Declarative table-driven targeted action, persistent-slot, 2-level response & flip-check loop.
+    TargetedRuleLoop {
+        #[serde(default = "default_two_u8")]
+        turn_draw_count: u8,
+        #[serde(default = "default_one_u8")]
+        dying_rescue_tag: u8,
+        #[serde(default)]
+        bounty_draw_on_group1_elim: u8,
+        #[serde(default)]
+        wipe_pivot_on_group0_elim: bool,
+        unit_stake: i64,
+        rules: Vec<CardBehaviorRule>,
+    },
 }
 
 fn default_i32_one() -> i32 {
     1
+}
+
+fn default_i32_two() -> i32 {
+    2
+}
+
+fn default_i32_four() -> i32 {
+    4
+}
+
+fn default_two_u8() -> u8 {
+    2
+}
+
+fn default_score_step() -> i32 {
+    40
 }
 
 fn default_true() -> bool {
@@ -454,5 +635,13 @@ pub enum IrOp {
     InterruptLoopKernel {
         max_completions: u8,
         partitions: usize,
+    },
+    TrickFollowKernel {
+        trump_group: i16,
+        target_score: i32,
+    },
+    TargetedRuleKernel {
+        rules: usize,
+        turn_draw: u8,
     },
 }

@@ -40,3 +40,18 @@
 2. **`src/tokenizer.rs`（`|V| = 1024` `u16` 纯整数闭集词表 + 单局随机对称双射）**：
    - **零文本泄露数学保证**：完全不读取 `RuleSpec.title`、`CardDef.label`、`Pattern.name` 或 `Block.id`；所有牌型经单局种子 `SymmetryPermuter` 随机双射至 `0..127` 且等价 `group` 随机置换，静态牌表行与多集对均按置换后 `card_tok` 升序排列。
    - **`max_seq_len: Option<usize>`（默认 `Some(2048)`）头尾保留动态滑窗**：超长局超出 `2048` 时 100% 锁定头部静态前缀（完整规则+牌表）与尾部当前决策帧（本人暗牌+精确未知牌池守恒向量+座位/资金锚点），仅整步滑出最早历史事件并标记 `TOK_HISTORY_TRUNCATED`。
+
+## 5. v0.6 通用吃墩跟牌、隐藏阵营、锁牌/对头路由与多目标响应栈扩展
+
+在不向 Rust/WGSL 内核或 `stdlib/core.ts` 引入任何玩法专有名词（零先验泄漏审计 `KERNEL_LEAK_HITS = 0`）的前提下，`v0.6` 在五大一等公民上补齐了 4 组纯数学原语，使外部脚本完整覆盖 9 款跨范式牌类（新增双升拖拉机、6 人山东够级、5 人山东保皇、108 张无武将双副扑克版《三国杀》）：
+
+1. **动态门类归并（`GroupRemap::MergeToTarget`）+ 底牌交换与强制跟牌吃墩（`Aux0Exchange` + `TrickFollowLoop`）**：
+   - 将大小王、当前级牌（主级牌 > 副级牌）与主花色动态合并至同一 `eff_group`，原副牌门内的级牌缺口自动闭合形成隔级连续序数，天然支持双升 80 分（`games/tractor_108.ts`）的强制跟门/跟对/跟拖拉机、主牌毙牌超吃与终墩 `Aux0` 底牌单×2/对×4 抠底零和结算。
+2. **憋尾锁牌与对头优先路由（`SubsetCompareLoop` 的 `locked_card_ids` + `opposite_priority_offset`）**：
+   - `locked_mask: u128` 约束指定牌元在手牌尚存非锁牌时禁止打出，仅允许最后一手收尾；`opposite_priority_offset` 在首引出牌后优先路由至 `(actor + offset) % N` 座位迎战，完整支撑 6 人 4 副牌 216 张山东够级（`games/gouji_216.ts`）的憋三与对头优先机制。
+3. **隐藏阵营分配与出牌亮身份（`SecretPartitionAssign` + `reveal_partition_on_emit_ids`）**：
+   - 支持按特殊标记牌持有者（`ByCardHolders`，同人双持自动触发独保全局倍率翻倍）或洗牌隐藏角色组（`ShuffledRoles`）初始化 `partition_group` 与逐座位可见掩码 `partition_known_mask`；FOSG `observe_state` 与 `tokenizer.rs` 严格遮罩未公开阵营，并在打出指定亮明牌时向全场公开身份，完整支撑 5 人 216 张山东保皇（`games/baohuang_216.ts`）。
+4. **声明式多目标响应栈与持久槽寄存器循环（`TargetedRuleLoop` + `seat_regs[seat][0..8]` + 3 层 `ResponseFrame`）**：
+   - 以 12 种纯整数行为算子（限频距离打击、响应拦截、寄存器恢复、4 类持久装备槽重算 `reach_range / defense_mode / ±1 距离 / 无限频次`、抽牌、距离抽取/拆除、交替对抗、全场广播响应、翻牌轮抽、借槽委托打击、延时翻牌判定 `AttachDelayedFlip`）及 `Source` 耗尽自动洗回守恒机制，驱动 108 张原版两副扑克花色点数坐标无武将版《三国杀》（`games/sanguosha_poker_108.ts`，5 人主忠反内、主 5 血/其余 4 血）。
+5. **词表零膨胀兼容（`|V| = 1024` 闭集保持不变）**：
+   - 新增原语、目标座位 `target_seat`、逐座位寄存器 `seat_regs`、活跃响应栈帧与翻牌判定事件仅占用预留区间 `784..=803`（20 个新槽位），最高已用词元 ID 为 `803 < 1024`。

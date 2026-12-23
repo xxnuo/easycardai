@@ -84,12 +84,29 @@ pub enum ActionOp {
     DeclarePartition = 5,
 }
 
+pub const MAX_SEAT_REGS: usize = 8;
+
+/// Generic stack frame for bounded response, counter, rescue, draft & end-turn discard prompts.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseFrame {
+    pub kind: u8,
+    pub required_tag: u8,
+    pub source_seat: u8,
+    pub responder_seat: u8,
+    pub victim_seat: u8,
+    pub pending_card_id: u8,
+    pub pending_seats_mask: u16,
+    pub delta_reg0: i16,
+}
+
 /// Compact zero-heap action descriptor (`Copy`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VmAction {
     pub op: ActionOp,
     pub actor: u8,
+    pub target_seat: i8,
     pub macro_bucket: u8,
     pub declared_tier: u8,
     pub declared_key: i16,
@@ -106,6 +123,7 @@ impl VmAction {
         Self {
             op,
             actor,
+            target_seat: -1,
             macro_bucket: 0,
             declared_tier: 0,
             declared_key: 0,
@@ -162,20 +180,25 @@ pub struct VmState {
 
     // Dynamic runtime card attributes
     pub eff_rank: [i16; MAX_TYPES],
+    pub eff_group: [i16; MAX_TYPES],
     pub wild_mask: u128,
+    pub locked_mask: u128,
+    pub reveal_emit_mask: u128,
     pub marker_type_id: i16,
 
     // 2. Pattern Memory Slots
     pub mem_slots: [MemPlaySlot; MAX_MEM_SLOTS],
 
-    // 3. First-Class Money Ledger & Scalar Registers
+    // 3. First-Class Money Ledger, Global Registers & Per-Seat Registers
     pub money: MoneyLedger,
     pub regs: [i32; MAX_REGS],
+    pub seat_regs: [[i32; MAX_SEAT_REGS]; MAX_SEATS],
 
     // 4. Seat Partition & Completion State
     pub num_seats: u8,
     pub active_mask: u16,
     pub finished_mask: u16,
+    pub eliminated_mask: u16,
     pub finish_order: [u8; MAX_SEATS],
     pub finish_count: u8,
 
@@ -194,13 +217,15 @@ pub struct VmState {
     pub current_seat: u8,
     pub step_dir: i8,
     pub consecutive_passes: u8,
+    pub opposite_tried: bool,
 
-    // Auction block runtime state
+    // Auction & Aux0Exchange block runtime state
     pub auction_high_level: u8,
     pub auction_winner: i8,
     pub auction_turns_taken: u8,
     pub auction_active_mask: u16,
     pub redeal_count: u8,
+    pub aux0_deposited: u8,
 
     // Simultaneous barrier runtime state (options or card rotation)
     pub barrier_pending_mask: u16,
@@ -215,6 +240,23 @@ pub struct VmState {
     pub interrupt_best_prio: u8,
     pub interrupt_best_action: VmAction,
     pub drawn_this_turn: bool,
+
+    // TrickFollowLoop runtime state
+    pub trick_plays_taken: u8,
+    pub trick_leader: u8,
+    pub trick_lead_group: i16,
+    pub trick_tuple_size: u8,
+    pub trick_chain_len: u8,
+    pub trick_card_count: u8,
+    pub trick_best_seat: u8,
+    pub trick_best_is_trump: bool,
+    pub trick_best_key: i16,
+
+    // TargetedRuleLoop bounded 3-frame response stack & turn owner
+    pub turn_owner: u8,
+    pub resp_depth: u8,
+    pub resp_stack: [ResponseFrame; 3],
+    pub last_flip_card: i16,
 
     pub step_count: u16,
     pub winning_group: i8,
@@ -231,14 +273,19 @@ impl VmState {
             zone_presence: [0; MAX_ZONES],
             zone_totals: [0; MAX_ZONES],
             eff_rank: [0; MAX_TYPES],
+            eff_group: [0; MAX_TYPES],
             wild_mask: 0,
+            locked_mask: 0,
+            reveal_emit_mask: 0,
             marker_type_id: -1,
             mem_slots: [MemPlaySlot::default(); MAX_MEM_SLOTS],
             money: MoneyLedger::zeroed(),
             regs: [0; MAX_REGS],
+            seat_regs: [[0; MAX_SEAT_REGS]; MAX_SEATS],
             num_seats: 0,
             active_mask: 0,
             finished_mask: 0,
+            eliminated_mask: 0,
             finish_order: [0; MAX_SEATS],
             finish_count: 0,
             partition_group: [0; MAX_SEATS],
@@ -252,11 +299,13 @@ impl VmState {
             current_seat: 0,
             step_dir: 1,
             consecutive_passes: 0,
+            opposite_tried: false,
             auction_high_level: 0,
             auction_winner: -1,
             auction_turns_taken: 0,
             auction_active_mask: 0,
             redeal_count: 0,
+            aux0_deposited: 0,
             barrier_pending_mask: 0,
             barrier_choices: [1; MAX_SEATS],
             barrier_expose: [false; MAX_SEATS],
@@ -267,6 +316,19 @@ impl VmState {
             interrupt_best_prio: 0,
             interrupt_best_action: VmAction::empty(ActionOp::Pass, 0),
             drawn_this_turn: false,
+            trick_plays_taken: 0,
+            trick_leader: 0,
+            trick_lead_group: -1,
+            trick_tuple_size: 1,
+            trick_chain_len: 1,
+            trick_card_count: 1,
+            trick_best_seat: 0,
+            trick_best_is_trump: false,
+            trick_best_key: -999,
+            turn_owner: 0,
+            resp_depth: 0,
+            resp_stack: [ResponseFrame::default(); 3],
+            last_flip_card: -1,
             step_count: 0,
             winning_group: -1,
         }

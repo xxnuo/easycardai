@@ -29,6 +29,8 @@ pub struct CompiledRule {
     pub distinct_ranks: Vec<i16>,
     pub group_coord_mask: Vec<[u128; 32]>,
     pub any_coord_mask: [u128; 32],
+    pub behavior_table: [Option<CardBehaviorKind>; MAX_TYPES],
+    pub gpu_compatible: bool,
     pub canonical_ir_tokens: Vec<u16>,
     pub rule_probe: [f32; 16],
 }
@@ -87,6 +89,39 @@ impl CompiledRule {
             }
         }
 
+        let mut behavior_table = [None; MAX_TYPES];
+        let mut has_cpu_only_block = false;
+        for blk in &spec.blocks {
+            match &blk.kind {
+                BlockKind::TargetedRuleLoop { rules, .. } => {
+                    has_cpu_only_block = true;
+                    for r in rules {
+                        if (r.card_id as usize) < MAX_TYPES {
+                            behavior_table[r.card_id as usize] = Some(r.behavior);
+                        }
+                    }
+                }
+                BlockKind::TrickFollowLoop { .. }
+                | BlockKind::SecretPartitionAssign { .. }
+                | BlockKind::Aux0Exchange { .. } => {
+                    has_cpu_only_block = true;
+                }
+                BlockKind::SubsetCompareLoop {
+                    locked_card_ids,
+                    reveal_partition_on_emit_ids,
+                    opposite_priority_offset,
+                    ..
+                } if !locked_card_ids.is_empty()
+                    || !reveal_partition_on_emit_ids.is_empty()
+                    || opposite_priority_offset.is_some() =>
+                {
+                    has_cpu_only_block = true;
+                }
+                _ => {}
+            }
+        }
+        let gpu_compatible = spec.num_seats <= 4 && !has_cpu_only_block;
+
         let rule_probe = Self::pass2_compute_probe(&spec, total_cards);
         let lowered_ir = Self::pass3_lower_ir_ops(&spec, &block_edges);
 
@@ -103,6 +138,8 @@ impl CompiledRule {
             distinct_ranks,
             group_coord_mask,
             any_coord_mask,
+            behavior_table,
+            gpu_compatible,
             canonical_ir_tokens: Vec::new(),
             rule_probe,
         };
@@ -381,16 +418,88 @@ impl CompiledRule {
                     }
                     (resolve_target(next_block, &blk.id)?, BLOCK_HALT)
                 }
-                BlockKind::SubsetCompareLoop { .. } | BlockKind::DrawInterruptLoop { .. } => {
+                BlockKind::SecretPartitionAssign { mode, next_block } => {
+                    match mode {
+                        SecretAssignMode::ByCardHolders {
+                            pivot_card,
+                            ally_card,
+                            ..
+                        } => {
+                            if (*pivot_card as usize) >= k_types || (*ally_card as usize) >= k_types
+                            {
+                                return Err(format!(
+                                    "Pass1 Error in block '{}': secret card_id out of range 0..{}",
+                                    blk.id, k_types
+                                ));
+                            }
+                        }
+                        SecretAssignMode::ShuffledRoles { role_groups, .. } => {
+                            if role_groups.len() != spec.num_seats as usize {
+                                return Err(format!(
+                                    "Pass1 Error in block '{}': role_groups len {} != num_seats {}",
+                                    blk.id,
+                                    role_groups.len(),
+                                    spec.num_seats
+                                ));
+                            }
+                        }
+                    }
+                    (resolve_target(next_block, &blk.id)?, BLOCK_HALT)
+                }
+                BlockKind::Aux0Exchange {
+                    deposit_count,
+                    next_block,
+                    ..
+                } => {
+                    if *deposit_count == 0 {
+                        return Err(format!(
+                            "Pass1 Error in block '{}': deposit_count must be >= 1",
+                            blk.id
+                        ));
+                    }
+                    (resolve_target(next_block, &blk.id)?, BLOCK_HALT)
+                }
+                BlockKind::SubsetCompareLoop {
+                    locked_card_ids,
+                    reveal_partition_on_emit_ids,
+                    ..
+                } => {
+                    for &cid in locked_card_ids.iter().chain(reveal_partition_on_emit_ids.iter()) {
+                        if (cid as usize) >= k_types {
+                            return Err(format!(
+                                "Pass1 Error in block '{}': card_id {} >= {}",
+                                blk.id, cid, k_types
+                            ));
+                        }
+                    }
+                    (BLOCK_HALT, BLOCK_HALT)
+                }
+                BlockKind::DrawInterruptLoop { .. } | BlockKind::TrickFollowLoop { .. } => {
+                    (BLOCK_HALT, BLOCK_HALT)
+                }
+                BlockKind::TargetedRuleLoop { rules, .. } => {
+                    for r in rules {
+                        if (r.card_id as usize) >= k_types {
+                            return Err(format!(
+                                "Pass1 Error in block '{}': rule card_id {} >= {}",
+                                blk.id, r.card_id, k_types
+                            ));
+                        }
+                    }
                     (BLOCK_HALT, BLOCK_HALT)
                 }
             };
             edges.push(edge);
         }
 
-        // Verify zero-step `GuardJump` subgraph is strictly acyclic!
+        let is_zero_step = |k: &BlockKind| {
+            matches!(
+                k,
+                BlockKind::GuardJump { .. } | BlockKind::SecretPartitionAssign { .. }
+            )
+        };
         for start_pc in 0..spec.blocks.len() {
-            if matches!(spec.blocks[start_pc].kind, BlockKind::GuardJump { .. }) {
+            if is_zero_step(&spec.blocks[start_pc].kind) {
                 let mut stack = vec![(start_pc as u8, 0u32)];
                 while let Some((cur, visited_mask)) = stack.pop() {
                     if cur == BLOCK_HALT {
@@ -399,11 +508,11 @@ impl CompiledRule {
                     let bit = 1u32 << (cur as usize);
                     if (visited_mask & bit) != 0 {
                         return Err(format!(
-                            "Pass1 Error: cycle detected in zero-step GuardJump blocks involving '{}'",
+                            "Pass1 Error: cycle detected in zero-step blocks involving '{}'",
                             spec.blocks[cur as usize].id
                         ));
                     }
-                    if matches!(spec.blocks[cur as usize].kind, BlockKind::GuardJump { .. }) {
+                    if is_zero_step(&spec.blocks[cur as usize].kind) {
                         let (t_pc, e_pc) = edges[cur as usize];
                         let next_mask = visited_mask | bit;
                         stack.push((t_pc, next_mask));
@@ -416,17 +525,58 @@ impl CompiledRule {
         Ok((total_cards, edges))
     }
 
-    /// Computes effective comparison rank of `type_id` given VM registers `regs`.
     #[inline(always)]
     pub fn compute_static_eff_rank(&self, type_id: usize, regs: &[i32; MAX_REGS]) -> i16 {
-        let base = self.spec.cards[type_id].rank;
-        match self.spec.rank_remap {
-            RankRemap::None => base,
+        self.compute_dynamic_group_and_rank(type_id, regs).1
+    }
+
+    #[inline]
+    pub fn compute_dynamic_group_and_rank(
+        &self,
+        type_id: usize,
+        regs: &[i32; MAX_REGS],
+    ) -> (i16, i16) {
+        let c = &self.spec.cards[type_id];
+        let base_rank = match self.spec.rank_remap {
+            RankRemap::None => c.rank,
             RankRemap::MatchRankReg { reg, mapped_rank } => {
-                if base as i32 == regs[reg as usize] {
+                if c.rank as i32 == regs[reg as usize] {
                     mapped_rank
                 } else {
-                    base
+                    c.rank
+                }
+            }
+        };
+        match &self.spec.group_remap {
+            GroupRemap::None => (c.group, base_rank),
+            GroupRemap::MergeToTarget {
+                target_group,
+                match_group_reg,
+                match_rank_reg,
+                fixed_ranks,
+                group_rank_boost,
+                fixed_rank_base,
+                level_rank_base,
+            } => {
+                if c.group == *target_group {
+                    return (*target_group, base_rank);
+                }
+                let in_grp = match_group_reg.is_some_and(|r| {
+                    (r as usize) < MAX_REGS && regs[r as usize] >= 0 && c.group as i32 == regs[r as usize]
+                });
+                let in_rnk = match_rank_reg
+                    .is_some_and(|r| (r as usize) < MAX_REGS && c.rank as i32 == regs[r as usize]);
+                if in_rnk {
+                    (*target_group, *level_rank_base + i16::from(in_grp))
+                } else if let Some(k) = fixed_ranks.iter().position(|&fr| fr == c.rank) {
+                    (
+                        *target_group,
+                        *fixed_rank_base + (k as i16) * 2 + i16::from(in_grp),
+                    )
+                } else if in_grp {
+                    (*target_group, c.rank + *group_rank_boost)
+                } else {
+                    (c.group, base_rank)
                 }
             }
         }
@@ -565,6 +715,18 @@ impl CompiledRule {
                         next_pc: e0,
                     })
                 }
+                BlockKind::SecretPartitionAssign { mode, .. } => {
+                    ops.push(IrOp::TurnOptionBarrier {
+                        mode: format!("SecretPartitionAssign({:?})", mode),
+                        next_pc: e0,
+                    })
+                }
+                BlockKind::Aux0Exchange { deposit_count, .. } => {
+                    ops.push(IrOp::ZoneTransferStep {
+                        mode: format!("Aux0Exchange(deposit={})", deposit_count),
+                        next_pc: e0,
+                    })
+                }
                 BlockKind::SubsetCompareLoop { allow_pass, .. } => {
                     ops.push(IrOp::SubsetLoopKernel {
                         allow_pass: *allow_pass,
@@ -576,6 +738,22 @@ impl CompiledRule {
                 } => ops.push(IrOp::InterruptLoopKernel {
                     max_completions: *max_completions,
                     partitions: spec.partition_patterns.len(),
+                }),
+                BlockKind::TrickFollowLoop {
+                    trump_group,
+                    non_pivot_target_score,
+                    ..
+                } => ops.push(IrOp::TrickFollowKernel {
+                    trump_group: *trump_group,
+                    target_score: *non_pivot_target_score,
+                }),
+                BlockKind::TargetedRuleLoop {
+                    turn_draw_count,
+                    rules,
+                    ..
+                } => ops.push(IrOp::TargetedRuleKernel {
+                    rules: rules.len(),
+                    turn_draw: *turn_draw_count,
                 }),
             }
         }
@@ -627,6 +805,17 @@ impl CompiledRule {
                 } => format!(
                     "  loop.draw_interrupt(max_done={}, partitions={})",
                     max_completions, partitions
+                ),
+                IrOp::TrickFollowKernel {
+                    trump_group,
+                    target_score,
+                } => format!(
+                    "  loop.trick_follow(trump_grp={}, target_score={})",
+                    trump_group, target_score
+                ),
+                IrOp::TargetedRuleKernel { rules, turn_draw } => format!(
+                    "  loop.targeted_rules(rules={}, turn_draw={})",
+                    rules, turn_draw
                 ),
             })
             .collect();

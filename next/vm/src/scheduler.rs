@@ -189,7 +189,7 @@ impl HeterogeneousVmScheduler {
         base_seed: u64,
         calibrated_rates: Option<(f64, &[f64])>,
     ) -> BackendBenchRecord {
-        if self.gpus.is_empty() {
+        if self.gpus.is_empty() || !rule.gpu_compatible {
             return self.run_cpu_multicore(rule, episodes, base_seed);
         }
 
@@ -349,20 +349,26 @@ impl HeterogeneousVmScheduler {
         let cpu_mt_rate = rec_mt.episodes_per_sec;
         records.push(rec_mt);
 
-        let mut gpu_rates = Vec::with_capacity(self.gpus.len());
-        for idx in 0..self.gpus.len() {
-            if let Ok(g_rec) = self.run_single_gpu(idx, rule, episodes, seed) {
-                gpu_rates.push(g_rec.episodes_per_sec);
-                records.push(g_rec);
-            } else {
-                gpu_rates.push(0.0);
+        if rule.gpu_compatible {
+            let mut gpu_rates = Vec::with_capacity(self.gpus.len());
+            for idx in 0..self.gpus.len() {
+                if let Ok(g_rec) = self.run_single_gpu(idx, rule, episodes, seed) {
+                    gpu_rates.push(g_rec.episodes_per_sec);
+                    records.push(g_rec);
+                } else {
+                    gpu_rates.push(0.0);
+                }
             }
-        }
 
-        if !self.gpus.is_empty() {
-            let rec_hyb =
-                self.run_simultaneous_hybrid(rule, episodes, seed, Some((cpu_mt_rate, &gpu_rates)));
-            records.push(rec_hyb);
+            if !self.gpus.is_empty() {
+                let rec_hyb = self.run_simultaneous_hybrid(
+                    rule,
+                    episodes,
+                    seed,
+                    Some((cpu_mt_rate, &gpu_rates)),
+                );
+                records.push(rec_hyb);
+            }
         }
 
         let best = records

@@ -14,14 +14,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::compiler::{CompiledRule, BLOCK_HALT};
 use crate::ir::{
-    AttachmentSpec, BlockKind, GuardCond, InitialActorPolicy, LoopTerminationSpec,
-    LoopTransferSpec, MarkerWildSpec, PartitionMode, PartitionPatternSpec, RankRemap, SeatRef,
-    SubsetPatternKind, VisibilityMode, WildSelector, MAX_REGS, MAX_TYPES,
+    AttachmentSpec, BlockKind, CardBehaviorKind, GroupRemap, GuardCond, InitialActorPolicy,
+    LoopTerminationSpec, LoopTransferSpec, MarkerWildSpec, PartitionMode, PartitionPatternSpec,
+    RankRemap, SeatRef, SecretAssignMode, SubsetPatternKind, VisibilityMode, WildSelector,
+    MAX_REGS, MAX_TYPES,
 };
 use crate::machine::resolve_seat_ref_public;
 use crate::simd_ops::FastRng;
 use crate::state::{
-    zone_seat_private, zone_seat_public, ActionOp, PendingMode, VmAction, VmState,
+    zone_seat_private, zone_seat_public, ActionOp, PendingMode, VmAction, VmState, MAX_SEAT_REGS,
     MEM_ACTIVE_SUBSET, MEM_LAST_SINGLE, ZONE_AUX0, ZONE_AUX1, ZONE_PUBLIC, ZONE_SOURCE,
 };
 
@@ -171,13 +172,15 @@ pub const TOK_REL_UNKNOWN: u16 = 767;
 /// `770 ..= 779` (10 slots): Observer-relative seat index `+0 .. +9`.
 pub const TOK_REL_SEAT_BASE: u16 = 770;
 
-/// Pre-allocated slots for Step 2 interactive & trump mechanics (`784 ..= 791`).
 pub const TOK_SEAT_REG_ANCHOR: u16 = 784;
 pub const TOK_TARGET_SEAT_TAG: u16 = 785;
 pub const TOK_RESP_PROMPT_TAG: u16 = 786;
 pub const TOK_FLIP_CHECK_TAG: u16 = 787;
 pub const TOK_EFF_GROUP_REMAP: u16 = 788;
 pub const TOK_LOCKED_CARD_MASK: u16 = 789;
+pub const TOK_BLK_AUX0_EXCHANGE: u16 = 790;
+pub const TOK_BLK_TARGETED_LOOP: u16 = 791;
+pub const TOK_BEH_BASE: u16 = 792;
 
 /// `832 ..= 1023` (192 slots): Reserved future vocabulary expansion.
 pub const TOK_RESERVED_BASE: u16 = 832;
@@ -431,6 +434,9 @@ impl TokenHistoryStep {
                         option_known_mask = 1u16 << action.actor;
                     }
                 }
+                BlockKind::Aux0Exchange { .. } => {
+                    cards_known_mask = 1u16 << action.actor;
+                }
                 _ => {}
             }
         }
@@ -516,6 +522,29 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
             out.push(encode_nonneg_int(*reg as u16));
             out.push(encode_signed_int(*mapped_rank as i32));
         }
+    }
+
+    if let GroupRemap::MergeToTarget {
+        target_group,
+        match_group_reg,
+        match_rank_reg,
+        fixed_ranks,
+        group_rank_boost,
+        fixed_rank_base,
+        level_rank_base,
+    } = &spec.group_remap
+    {
+        out.push(TOK_EFF_GROUP_REMAP);
+        out.push(perm.group_tok(*target_group));
+        out.push(match_group_reg.map_or(TOK_NONE_SENTINEL, |r| encode_nonneg_int(r as u16)));
+        out.push(match_rank_reg.map_or(TOK_NONE_SENTINEL, |r| encode_nonneg_int(r as u16)));
+        out.push(encode_nonneg_int(fixed_ranks.len() as u16));
+        for &fr in fixed_ranks {
+            out.push(encode_signed_int(fr as i32));
+        }
+        out.push(encode_signed_int(*group_rank_boost as i32));
+        out.push(encode_signed_int(*fixed_rank_base as i32));
+        out.push(encode_signed_int(*level_rank_base as i32));
     }
 
     // 2. Citizen 2: `Zone` Setup
@@ -749,9 +778,43 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
                 }
                 push_edge(&mut out, e0);
             }
+            BlockKind::SecretPartitionAssign { mode, .. } => {
+                out.push(TOK_BLK_SECRET_GROUP_ASSIGN);
+                match mode {
+                    SecretAssignMode::ByCardHolders {
+                        pivot_card,
+                        ally_card,
+                        solo_stake_scale,
+                    } => {
+                        out.push(encode_nonneg_int(0));
+                        out.push(perm.card_tok(*pivot_card));
+                        out.push(perm.card_tok(*ally_card));
+                        out.push(encode_signed_int(*solo_stake_scale));
+                    }
+                    SecretAssignMode::ShuffledRoles {
+                        pivot_public,
+                        role_groups,
+                        ..
+                    } => {
+                        out.push(encode_nonneg_int(1));
+                        out.push(encode_bool(*pivot_public));
+                        out.push(encode_nonneg_int(role_groups.len() as u16));
+                        for &rg in role_groups {
+                            out.push(encode_nonneg_int(rg as u16));
+                        }
+                    }
+                }
+                push_edge(&mut out, e0);
+            }
+            BlockKind::Aux0Exchange { deposit_count, .. } => {
+                out.push(TOK_BLK_AUX0_EXCHANGE);
+                out.push(encode_nonneg_int(*deposit_count as u16));
+                push_edge(&mut out, e0);
+            }
             BlockKind::SubsetCompareLoop {
                 allow_pass,
                 collect_staging_score,
+                locked_card_ids,
                 termination,
                 transfer,
                 ..
@@ -759,6 +822,14 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
                 out.push(TOK_BLK_SUBSET_LOOP);
                 out.push(encode_bool(*allow_pass));
                 out.push(encode_bool(*collect_staging_score));
+                if !locked_card_ids.is_empty() {
+                    let mut ltoks: Vec<u16> =
+                        locked_card_ids.iter().map(|&id| perm.card_tok(id)).collect();
+                    ltoks.sort_unstable();
+                    out.push(TOK_LOCKED_CARD_MASK);
+                    out.push(encode_nonneg_int(ltoks.len() as u16));
+                    out.extend(ltoks);
+                }
                 match termination {
                     LoopTerminationSpec::FirstReachesThreshold { .. } => {
                         out.push(TOK_TERM_FIRST_THRESH);
@@ -798,6 +869,47 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
                 out.push(encode_money_log_bucket(*self_partition_stake));
                 out.push(encode_money_log_bucket(*claim_partition_stake));
                 out.push(encode_nonneg_int(*max_completions as u16));
+            }
+            BlockKind::TrickFollowLoop {
+                trump_group,
+                aux0_mult_single,
+                aux0_mult_pair,
+                non_pivot_target_score,
+                score_step,
+                unit_stake,
+            } => {
+                out.push(TOK_BLK_TRICK_FOLLOW_LOOP);
+                out.push(perm.group_tok(*trump_group));
+                out.push(encode_signed_int(*aux0_mult_single));
+                out.push(encode_signed_int(*aux0_mult_pair));
+                out.push(encode_signed_int(*non_pivot_target_score));
+                out.push(encode_signed_int(*score_step));
+                out.push(encode_money_log_bucket(*unit_stake));
+            }
+            BlockKind::TargetedRuleLoop {
+                turn_draw_count,
+                dying_rescue_tag,
+                bounty_draw_on_group1_elim,
+                wipe_pivot_on_group0_elim,
+                unit_stake,
+                rules,
+            } => {
+                out.push(TOK_BLK_TARGETED_LOOP);
+                out.push(encode_nonneg_int(*turn_draw_count as u16));
+                out.push(encode_nonneg_int(*dying_rescue_tag as u16));
+                out.push(encode_nonneg_int(*bounty_draw_on_group1_elim as u16));
+                out.push(encode_bool(*wipe_pivot_on_group0_elim));
+                out.push(encode_money_log_bucket(*unit_stake));
+                let mut sorted_rules: Vec<(u16, CardBehaviorKind)> = rules
+                    .iter()
+                    .map(|r| (perm.card_tok(r.card_id), r.behavior))
+                    .collect();
+                sorted_rules.sort_unstable_by_key(|&(ctok, _)| ctok);
+                out.push(encode_nonneg_int(sorted_rules.len() as u16));
+                for (ctok, beh) in sorted_rules {
+                    out.push(ctok);
+                    out.push(TOK_BEH_BASE + behavior_opcode_idx(beh));
+                }
             }
         }
     }
@@ -864,7 +976,23 @@ fn encode_guard_cond(cond: GuardCond, perm: &SymmetryPermuter, out: &mut Vec<u16
 // Part 2: FOSG-Projected History Step Event & Candidate Action Encoders
 // ============================================================================
 
-/// Encodes one historical step event under `observer_seat`'s FOSG visibility mask.
+fn behavior_opcode_idx(beh: CardBehaviorKind) -> u16 {
+    match beh {
+        CardBehaviorKind::LimitedStrike { .. } => 0,
+        CardBehaviorKind::ResponseOnly { .. } => 1,
+        CardBehaviorKind::RestoreReg0 { .. } => 2,
+        CardBehaviorKind::InstallPersistentSlot { .. } => 3,
+        CardBehaviorKind::DrawCards { .. } => 4,
+        CardBehaviorKind::ExtractFromTarget { .. } => 5,
+        CardBehaviorKind::AlternatingContest { .. } => 6,
+        CardBehaviorKind::BroadcastPromptOthers { .. } => 7,
+        CardBehaviorKind::BroadcastRestoreAll { .. } => 8,
+        CardBehaviorKind::RevealAndDraftAll { .. } => 9,
+        CardBehaviorKind::DelegateSlot0Strike { .. } => 10,
+        CardBehaviorKind::AttachDelayedFlip { .. } => 11,
+    }
+}
+
 pub fn encode_history_step(
     ev: &TokenHistoryStep,
     observer_seat: Option<u8>,
@@ -876,6 +1004,10 @@ pub fn encode_history_step(
     out.push(encode_nonneg_int(ev.block_pc as u16));
     out.push(encode_rel_seat(ev.action.actor, observer_seat, num_seats));
     out.push(encode_action_op(ev.action.op));
+    if ev.action.target_seat >= 0 {
+        out.push(TOK_TARGET_SEAT_TAG);
+        out.push(encode_rel_seat(ev.action.target_seat as u8, observer_seat, num_seats));
+    }
 
     let opt_visible = observer_seat.is_none_or(|s| (ev.option_known_mask & (1u16 << s)) != 0);
     let cards_visible = observer_seat.is_none_or(|s| (ev.cards_known_mask & (1u16 << s)) != 0);
@@ -908,17 +1040,20 @@ pub fn encode_history_step(
     }
 }
 
-/// Encodes a candidate legal `VmAction` into a pure-integer token slice for the Two-Stage Policy Head.
 pub fn encode_action_tokens(
     action: &VmAction,
     observer_seat: Option<u8>,
     num_seats: u8,
     perm: &SymmetryPermuter,
 ) -> Vec<u16> {
-    let mut out = Vec::with_capacity(8 + (action.num_pairs as usize) * 2);
+    let mut out = Vec::with_capacity(10 + (action.num_pairs as usize) * 2);
     out.push(TOK_BOS_ACTION);
     out.push(encode_action_op(action.op));
     out.push(encode_rel_seat(action.actor, observer_seat, num_seats));
+    if action.target_seat >= 0 {
+        out.push(TOK_TARGET_SEAT_TAG);
+        out.push(encode_rel_seat(action.target_seat as u8, observer_seat, num_seats));
+    }
     if action.op != ActionOp::Pass {
         out.push(encode_nonneg_int(action.macro_bucket as u16));
         out.push(encode_nonneg_int(action.declared_tier as u16));
@@ -1023,6 +1158,20 @@ pub fn encode_decision_frame(
         }
     }
 
+    if st.resp_depth > 0 {
+        let rf = &st.resp_stack[(st.resp_depth - 1) as usize];
+        out.push(TOK_RESP_PROMPT_TAG);
+        out.push(encode_nonneg_int(rf.kind as u16));
+        out.push(encode_nonneg_int(rf.required_tag as u16));
+        out.push(encode_rel_seat(rf.source_seat, observer_seat, n_seats));
+        out.push(encode_rel_seat(rf.responder_seat, observer_seat, n_seats));
+        out.push(encode_rel_seat(rf.victim_seat, observer_seat, n_seats));
+    }
+    if st.last_flip_card >= 0 && (st.last_flip_card as usize) < rule.num_types {
+        out.push(TOK_FLIP_CHECK_TAG);
+        out.push(perm.card_tok(st.last_flip_card as u8));
+    }
+
     // Pattern Memory Slots (`MEM_ACTIVE_SUBSET` & `MEM_LAST_SINGLE`)
     let active_slot = &st.mem_slots[MEM_ACTIVE_SUBSET];
     out.push(TOK_MEM_ACTIVE_SUBSET);
@@ -1119,6 +1268,13 @@ pub fn encode_decision_frame(
         out.push(encode_money_log_bucket(st.money.balance[s_usize]));
         out.push(encode_ratio_bucket(st.money.balance[s_usize], unit_denom));
         out.push(encode_money_log_bucket(st.money.net_delta[s_usize]));
+
+        if st.seat_regs[s_usize].iter().any(|&v| v != 0) {
+            out.push(TOK_SEAT_REG_ANCHOR);
+            for r in 0..MAX_SEAT_REGS {
+                out.push(encode_signed_int(st.seat_regs[s_usize][r]));
+            }
+        }
 
         // Exposed `SeatPublic[s]` cards (e.g. exposed tuples/melds or publicly revealed private hand)
         if st.zone_totals[mz as usize] > 0 {

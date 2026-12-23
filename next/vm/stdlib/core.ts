@@ -1,8 +1,8 @@
 /**
- * `stdlib/core.ts` — Pure 5 First-Class Primitives Interface for `unicard-vm` v0.4.
+ * `stdlib/core.ts` — Pure 5 First-Class Primitives Interface for `unicard-vm` v0.6.
  *
  * This file is the ONLY contract with the Rust/WGSL VM kernel (`src/ir.rs`).
- * It contains ZERO game-specific concepts (no poker, mahjong, landlord, tribute, bomb, or chi/peng/gang).
+ * It contains ZERO domain-specific game names, keywords, or hardcoded rule branches.
  * Every higher-level card set, pattern template, or stage flow lives outside the VM in `stdlib/*.ts` or user `.ts` files.
  */
 
@@ -143,6 +143,20 @@ export const Wild = {
   },
 } as const;
 
+export type GroupRemap =
+  | "None"
+  | {
+      readonly MergeToTarget: {
+        readonly target_group: number;
+        readonly match_group_reg: number | null;
+        readonly match_rank_reg: number | null;
+        readonly fixed_ranks: readonly number[];
+        readonly group_rank_boost: number;
+        readonly fixed_rank_base: number;
+        readonly level_rank_base: number;
+      };
+    };
+
 export const Remap = {
   none(): RankRemap {
     return "None";
@@ -151,6 +165,28 @@ export const Remap = {
     assertInt("Remap.matchRankReg", "reg", reg, 0, 15);
     assertInt("Remap.matchRankReg", "mappedRank", mappedRank, -32, 256);
     return { MatchRankReg: { reg, mapped_rank: mappedRank } };
+  },
+  mergeGroup(opts: {
+    readonly targetGroup: number;
+    readonly matchGroupReg?: number | null;
+    readonly matchRankReg?: number | null;
+    readonly fixedRanks?: readonly number[];
+    readonly groupRankBoost?: number;
+    readonly fixedRankBase?: number;
+    readonly levelRankBase?: number;
+  }): GroupRemap {
+    assertInt("Remap.mergeGroup", "targetGroup", opts.targetGroup, 0, 31);
+    return {
+      MergeToTarget: {
+        target_group: opts.targetGroup,
+        match_group_reg: opts.matchGroupReg ?? null,
+        match_rank_reg: opts.matchRankReg ?? null,
+        fixed_ranks: opts.fixedRanks ? [...opts.fixedRanks] : [],
+        group_rank_boost: opts.groupRankBoost ?? 40,
+        fixed_rank_base: opts.fixedRankBase ?? 100,
+        level_rank_base: opts.levelRankBase ?? 120,
+      },
+    };
   },
 } as const;
 
@@ -415,7 +451,7 @@ export const Pattern = {
     assertInt("Pattern.adjacencyChain", "bucket", opts.bucket, 0, 31);
     assertInt("Pattern.adjacencyChain", "lenMin", opts.lenMin, 1, 24);
     assertInt("Pattern.adjacencyChain", "lenMax", opts.lenMax, opts.lenMin, 24);
-    assertInt("Pattern.adjacencyChain", "tupleSize", opts.tupleSize, 1, 8);
+    assertInt("Pattern.adjacencyChain", "tupleSize", opts.tupleSize, 1, 24);
     assertInt("Pattern.adjacencyChain", "stepDelta", opts.stepDelta, 0, 4);
     return {
       id: 0,
@@ -461,10 +497,10 @@ export const Pattern = {
       "allowWild",
       "wildTierOffset",
     ]);
-    assertInt("Pattern.uniformScale", "minLen", opts.minLen, 2, 16);
-    assertInt("Pattern.uniformScale", "maxLen", opts.maxLen, opts.minLen, 16);
+    assertInt("Pattern.uniformScale", "minLen", opts.minLen, 2, 32);
+    assertInt("Pattern.uniformScale", "maxLen", opts.maxLen, opts.minLen, 32);
     const tierBase = opts.tierBase ?? 1;
-    assertInt("Pattern.uniformScale", "tierBase", tierBase, 1, 15);
+    assertInt("Pattern.uniformScale", "tierBase", tierBase, 1, 31);
     return {
       id: 0,
       name: opts.name,
@@ -687,11 +723,27 @@ export type BlockKind =
       };
     }
   | {
+      readonly SecretPartitionAssign: {
+        readonly mode: SecretAssignMode;
+        readonly next_block: string;
+      };
+    }
+  | {
+      readonly Aux0Exchange: {
+        readonly deposit_count: number;
+        readonly set_group_reg_from_last: number | null;
+        readonly next_block: string;
+      };
+    }
+  | {
       readonly SubsetCompareLoop: {
         readonly allow_pass: boolean;
         readonly scale_min_tier: number | null;
         readonly collect_staging_score: boolean;
         readonly scale_triggers: readonly ScaleTriggerSpec[];
+        readonly locked_card_ids?: readonly number[];
+        readonly reveal_partition_on_emit_ids?: readonly number[];
+        readonly opposite_priority_offset?: number | null;
         readonly termination: LoopTerminationSpec;
         readonly transfer: LoopTransferSpec;
       };
@@ -708,7 +760,63 @@ export type BlockKind =
         readonly max_completions: number;
         readonly source_empty_ready_stake: number;
       };
+    }
+  | {
+      readonly TrickFollowLoop: {
+        readonly trump_group: number;
+        readonly aux0_mult_single: number;
+        readonly aux0_mult_pair: number;
+        readonly non_pivot_target_score: number;
+        readonly score_step: number;
+        readonly unit_stake: number;
+      };
+    }
+  | {
+      readonly TargetedRuleLoop: {
+        readonly turn_draw_count: number;
+        readonly dying_rescue_tag: number;
+        readonly bounty_draw_on_group1_elim: number;
+        readonly wipe_pivot_on_group0_elim: boolean;
+        readonly unit_stake: number;
+        readonly rules: readonly CardBehaviorRule[];
+      };
     };
+
+export type SecretAssignMode =
+  | {
+      readonly ByCardHolders: {
+        readonly pivot_card: number;
+        readonly ally_card: number;
+        readonly solo_stake_scale: number;
+      };
+    }
+  | {
+      readonly ShuffledRoles: {
+        readonly pivot_public: boolean;
+        readonly role_groups: readonly number[];
+        readonly pivot_init_seat_regs: readonly (readonly [number, number])[];
+        readonly other_init_seat_regs: readonly (readonly [number, number])[];
+      };
+    };
+
+export type CardBehaviorKind =
+  | { readonly LimitedStrike: { readonly rate_limit: number; readonly blocked_by_defense2_groups_mask: number; readonly prompt_tag: number; readonly delta_reg0: number } }
+  | { readonly ResponseOnly: { readonly response_tag: number } }
+  | { readonly RestoreReg0: { readonly delta_reg0: number; readonly rescue_tag: number } }
+  | { readonly InstallPersistentSlot: { readonly slot_id: number; readonly reg_idx: number; readonly reg_val: number; readonly unlimited_rate: boolean } }
+  | { readonly DrawCards: { readonly count: number; readonly counter_tag: number } }
+  | { readonly ExtractFromTarget: { readonly max_distance: number; readonly take_to_actor: boolean; readonly counter_tag: number } }
+  | { readonly AlternatingContest: { readonly prompt_tag: number; readonly delta_reg0: number; readonly counter_tag: number } }
+  | { readonly BroadcastPromptOthers: { readonly prompt_tag: number; readonly delta_reg0: number; readonly counter_tag: number } }
+  | { readonly BroadcastRestoreAll: { readonly delta_reg0: number; readonly counter_tag: number } }
+  | { readonly RevealAndDraftAll: { readonly counter_tag: number } }
+  | { readonly DelegateSlot0Strike: { readonly prompt_tag: number; readonly delta_reg0: number; readonly counter_tag: number } }
+  | { readonly AttachDelayedFlip: { readonly slot_id: number; readonly self_target: boolean; readonly max_distance: number; readonly trigger_groups_mask: number; readonly trigger_min_rank: number; readonly trigger_max_rank: number; readonly skip_play_phase: boolean; readonly trigger_delta_reg0: number; readonly rotate_on_no_trigger: boolean; readonly counter_tag: number } };
+
+export interface CardBehaviorRule {
+  readonly card_id: number;
+  readonly behavior: CardBehaviorKind;
+}
 
 export interface BlockSpec {
   readonly id: string;
@@ -868,6 +976,47 @@ export const Block = {
     };
   },
 
+  secretPartitionAssign(
+    id: string,
+    opts: {
+      readonly mode: SecretAssignMode;
+      readonly nextBlock: string;
+    }
+  ): BlockSpec {
+    checkAllowedKeys("Block.secretPartitionAssign", opts, ["mode", "nextBlock"]);
+    return {
+      id,
+      kind: {
+        SecretPartitionAssign: {
+          mode: opts.mode,
+          next_block: opts.nextBlock,
+        },
+      },
+    };
+  },
+
+  aux0Exchange(
+    id: string,
+    opts: {
+      readonly depositCount: number;
+      readonly setGroupRegFromLast?: number | null;
+      readonly nextBlock: string;
+    }
+  ): BlockSpec {
+    checkAllowedKeys("Block.aux0Exchange", opts, ["depositCount", "setGroupRegFromLast", "nextBlock"]);
+    assertInt("Block.aux0Exchange", "depositCount", opts.depositCount, 1, 32);
+    return {
+      id,
+      kind: {
+        Aux0Exchange: {
+          deposit_count: opts.depositCount,
+          set_group_reg_from_last: opts.setGroupRegFromLast ?? null,
+          next_block: opts.nextBlock,
+        },
+      },
+    };
+  },
+
   subsetCompareLoop(
     id: string,
     opts: {
@@ -875,6 +1024,9 @@ export const Block = {
       readonly scaleMinTier?: number | null;
       readonly collectStagingScore?: boolean;
       readonly scaleTriggers?: readonly ScaleTriggerSpec[];
+      readonly lockedCardIds?: readonly number[];
+      readonly revealPartitionOnEmitIds?: readonly number[];
+      readonly oppositePriorityOffset?: number | null;
       readonly termination?: LoopTerminationSpec;
       readonly transfer: LoopTransferSpec;
     }
@@ -884,6 +1036,9 @@ export const Block = {
       "scaleMinTier",
       "collectStagingScore",
       "scaleTriggers",
+      "lockedCardIds",
+      "revealPartitionOnEmitIds",
+      "oppositePriorityOffset",
       "termination",
       "transfer",
     ]);
@@ -895,6 +1050,9 @@ export const Block = {
           scale_min_tier: opts.scaleMinTier ?? null,
           collect_staging_score: opts.collectStagingScore ?? false,
           scale_triggers: opts.scaleTriggers ? [...opts.scaleTriggers] : [],
+          locked_card_ids: opts.lockedCardIds ? [...opts.lockedCardIds] : [],
+          reveal_partition_on_emit_ids: opts.revealPartitionOnEmitIds ? [...opts.revealPartitionOnEmitIds] : [],
+          opposite_priority_offset: opts.oppositePriorityOffset ?? null,
           termination: opts.termination ?? { FirstReachesThreshold: { non_pivot_threshold_reg: null } },
           transfer: opts.transfer,
         },
@@ -944,11 +1102,75 @@ export const Block = {
       },
     };
   },
-} as const;
 
-// ============================================================================
-// Top-Level Program Contract (`defineProgram` -> `RuleSpec`)
-// ============================================================================
+  trickFollowLoop(
+    id: string,
+    opts: {
+      readonly trumpGroup: number;
+      readonly aux0MultSingle?: number;
+      readonly aux0MultPair?: number;
+      readonly nonPivotTargetScore: number;
+      readonly scoreStep: number;
+      readonly unitStake: number;
+    }
+  ): BlockSpec {
+    checkAllowedKeys("Block.trickFollowLoop", opts, [
+      "trumpGroup",
+      "aux0MultSingle",
+      "aux0MultPair",
+      "nonPivotTargetScore",
+      "scoreStep",
+      "unitStake",
+    ]);
+    return {
+      id,
+      kind: {
+        TrickFollowLoop: {
+          trump_group: opts.trumpGroup,
+          aux0_mult_single: opts.aux0MultSingle ?? 2,
+          aux0_mult_pair: opts.aux0MultPair ?? 4,
+          non_pivot_target_score: opts.nonPivotTargetScore,
+          score_step: opts.scoreStep,
+          unit_stake: opts.unitStake,
+        },
+      },
+    };
+  },
+
+  targetedRuleLoop(
+    id: string,
+    opts: {
+      readonly turnDrawCount?: number;
+      readonly dyingRescueTag: number;
+      readonly bountyDrawOnGroup1Elim?: number;
+      readonly wipePivotOnGroup0Elim?: boolean;
+      readonly unitStake: number;
+      readonly rules: readonly CardBehaviorRule[];
+    }
+  ): BlockSpec {
+    checkAllowedKeys("Block.targetedRuleLoop", opts, [
+      "turnDrawCount",
+      "dyingRescueTag",
+      "bountyDrawOnGroup1Elim",
+      "wipePivotOnGroup0Elim",
+      "unitStake",
+      "rules",
+    ]);
+    return {
+      id,
+      kind: {
+        TargetedRuleLoop: {
+          turn_draw_count: opts.turnDrawCount ?? 2,
+          dying_rescue_tag: opts.dyingRescueTag,
+          bounty_draw_on_group1_elim: opts.bountyDrawOnGroup1Elim ?? 3,
+          wipe_pivot_on_group0_elim: opts.wipePivotOnGroup0Elim ?? true,
+          unit_stake: opts.unitStake,
+          rules: [...opts.rules],
+        },
+      },
+    };
+  },
+} as const;
 
 export interface VmProgramSpec {
   readonly title: string;
@@ -959,6 +1181,7 @@ export interface VmProgramSpec {
   readonly money: MoneyRuleSpec;
   readonly wild_selector: WildSelector;
   readonly rank_remap: RankRemap;
+  readonly group_remap: GroupRemap;
   readonly subset_patterns: readonly SubsetPatternSpec[];
   readonly partition_patterns: readonly PartitionPatternSpec[];
   readonly setup: SetupSpec;
@@ -974,6 +1197,7 @@ export interface ProgramInput {
   readonly money?: MoneyRuleSpec;
   readonly wildSelector?: WildSelector;
   readonly rankRemap?: RankRemap;
+  readonly groupRemap?: GroupRemap;
   readonly subsetPatterns?: readonly SubsetPatternSpec[];
   readonly partitionPatterns?: readonly PartitionPatternSpec[];
   readonly setup: SetupSpec;
@@ -990,6 +1214,7 @@ export function defineProgram(cfg: ProgramInput): VmProgramSpec {
     "money",
     "wildSelector",
     "rankRemap",
+    "groupRemap",
     "subsetPatterns",
     "partitionPatterns",
     "setup",
@@ -1011,6 +1236,7 @@ export function defineProgram(cfg: ProgramInput): VmProgramSpec {
     money: cfg.money ?? Money.ledger(),
     wild_selector: cfg.wildSelector ?? "None",
     rank_remap: cfg.rankRemap ?? "None",
+    group_remap: cfg.groupRemap ?? "None",
     subset_patterns: subsetPatterns,
     partition_patterns: cfg.partitionPatterns ? [...cfg.partitionPatterns] : [],
     setup: cfg.setup,

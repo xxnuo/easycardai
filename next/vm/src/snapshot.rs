@@ -62,6 +62,8 @@ pub struct ObservedCard {
 pub struct SeatObservation {
     pub seat: u8,
     pub team: u8,
+    pub seat_regs: [i32; MAX_SEAT_REGS],
+    pub eliminated: bool,
     pub hand_count: u16,
     pub hand_cards: Vec<ObservedCard>,
     pub open_meld_cards: Vec<ObservedCard>,
@@ -102,7 +104,9 @@ pub fn load_snapshot(rule: &CompiledRule, snap: &MidGameSnapshot) -> Result<VmSt
 
     let mut dummy_rng = FastRng::from_seed(snap.seed ^ 0x55AA_55AA);
     for tid in 0..rule.num_types {
-        st.eff_rank[tid] = rule.compute_static_eff_rank(tid, &st.regs);
+        let (eg, er) = rule.compute_dynamic_group_and_rank(tid, &st.regs);
+        st.eff_group[tid] = eg;
+        st.eff_rank[tid] = er;
     }
     st.wild_mask = rule.compute_base_wild_mask(&st.regs);
 
@@ -348,6 +352,19 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
         .map(|t| (t as u8, rule.spec.cards[t].label.clone(), unknown_counts[t]))
         .collect();
 
+    let proj_team = |s: usize| -> u8 {
+        match observer_seat {
+            None => st.partition_group[s],
+            Some(obs) => {
+                if (st.partition_known_mask[s] & (1u16 << obs)) != 0 {
+                    st.partition_group[s]
+                } else {
+                    255
+                }
+            }
+        }
+    };
+
     let mut seats = Vec::with_capacity(st.num_seats as usize);
     for s in 0..st.num_seats {
         let hz = zone_seat_private(s);
@@ -370,9 +387,15 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
             }
         }
         seats.push(SeatObservation {
-            seat: s, team: st.partition_group[s as usize], hand_count: st.zone_totals[hz as usize],
-            hand_cards: project_zone(hz), open_meld_cards: project_zone(mz),
-            feasible_union_mask_hex: format!("0x{:032x}", feas_union), deduced_eliminated_labels,
+            seat: s,
+            team: proj_team(s as usize),
+            seat_regs: st.seat_regs[s as usize],
+            eliminated: (st.eliminated_mask & (1u16 << s)) != 0,
+            hand_count: st.zone_totals[hz as usize],
+            hand_cards: project_zone(hz),
+            open_meld_cards: project_zone(mz),
+            feasible_union_mask_hex: format!("0x{:032x}", feas_union),
+            deduced_eliminated_labels,
         });
     }
 
@@ -382,12 +405,13 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
     let block_id = rule.spec.blocks.get(st.block_pc as usize).map(|b| b.id.clone()).unwrap_or_else(|| "HALT".into());
     let money_bal = st.money.balance[..n_usize].to_vec();
     let money_delta = st.money.net_delta[..n_usize].to_vec();
+    let team_id_vec: Vec<u8> = (0..n_usize).map(&proj_team).collect();
 
     PlayerObservation {
         observer_seat, phase_idx: st.block_pc, block_id, pending_mode: st.pending_mode,
         current_seat: st.current_seat, step_count: st.step_count, redeal_count: st.redeal_count,
         indicator_label, global_mult: st.money.global_mult, seat_mult: st.money.seat_mult[..n_usize].to_vec(),
-        team_id: st.partition_group[..n_usize].to_vec(), money_balance: money_bal.clone(),
+        team_id: team_id_vec, money_balance: money_bal.clone(),
         money_entry_cap: st.money.entry_cap[..n_usize].to_vec(), money_net_delta: money_delta.clone(),
         money_pot: st.money.pot, money_rake: st.money.rake_collected, stack: money_bal, payoff_delta: money_delta,
         play_counts: st.emit_counts[..n_usize].to_vec(), captured_points: st.captured_scores[..n_usize].to_vec(),

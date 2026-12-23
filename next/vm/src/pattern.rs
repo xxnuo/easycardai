@@ -60,11 +60,11 @@ pub fn generate_subset_actions(
     }
 
     // Distinct effective ranks sorted ascending
-    let mut power_levels = [0i16; 32];
+    let mut power_levels = [0i16; MAX_TYPES];
     let mut num_powers = 0usize;
     for &ep in &eff_of_type[..rule.num_types] {
         if let Err(pos) = power_levels[..num_powers].binary_search(&ep) {
-            if num_powers < 32 {
+            if num_powers < MAX_TYPES {
                 power_levels.copy_within(pos..num_powers, pos + 1);
                 power_levels[pos] = ep;
                 num_powers += 1;
@@ -72,12 +72,12 @@ pub fn generate_subset_actions(
         }
     }
 
-    let mut nonwild_by_p = [0u8; 32];
-    let mut all_by_p = [0u8; 32];
-    let mut p_types_nonwild = [[0u8; 8]; 32];
-    let mut p_types_nonwild_len = [0u8; 32];
-    let mut p_types_all = [[0u8; 8]; 32];
-    let mut p_types_all_len = [0u8; 32];
+    let mut nonwild_by_p = [0u8; MAX_TYPES];
+    let mut all_by_p = [0u8; MAX_TYPES];
+    let mut p_types_nonwild = [[0u8; 8]; MAX_TYPES];
+    let mut p_types_nonwild_len = [0u8; MAX_TYPES];
+    let mut p_types_all = [[0u8; 8]; MAX_TYPES];
+    let mut p_types_all_len = [0u8; MAX_TYPES];
 
     let mut pm = present_mask;
     while pm != 0 {
@@ -588,19 +588,18 @@ fn attach_secondary_and_emit(
     }
 
     let mut rem = *hand_counts;
-    let mut main_powers_mask = 0u64;
+    let mut main_powers_mask = 0u128;
     for i in 0..(base_act.num_pairs as usize) {
         let (tid, c) = base_act.pairs[i];
         rem[tid as usize] = rem[tid as usize].saturating_sub(c);
-        // Only exclude non-wild power or primary declared key so leftover wildcards don't block their rank unnecessarily
         if (wild_mask_for_wings & (1u128 << tid)) == 0 {
             if let Ok(p_idx) = power_levels.binary_search(&eff_of_type[tid as usize]) {
-                main_powers_mask |= 1u64 << p_idx;
+                main_powers_mask |= 1u128 << p_idx;
             }
         }
     }
     if let Ok(main_p_idx) = power_levels.binary_search(&base_act.declared_key) {
-        main_powers_mask |= 1u64 << main_p_idx;
+        main_powers_mask |= 1u128 << main_p_idx;
     }
 
     let mut rem_wild_list = [(0u8, 0u8); 8];
@@ -625,7 +624,7 @@ fn attach_secondary_and_emit(
     let mut num_cands = 0usize;
 
     for (p_idx, &ep) in power_levels.iter().enumerate() {
-        if (main_powers_mask & (1u64 << p_idx)) != 0 {
+        if (main_powers_mask & (1u128 << p_idx)) != 0 {
             continue;
         }
         let mut sum_c = 0u8;

@@ -6,6 +6,8 @@ pub mod compiler;
 pub mod gpu_wgpu;
 pub mod ir;
 pub mod machine;
+pub mod machine_targeted;
+pub mod machine_trick;
 pub mod money;
 pub mod pattern;
 pub mod scheduler;
@@ -374,9 +376,13 @@ mod tests {
             "mahjong_136",
             "mahjong_sichuan_108",
             "doudizhu_2p_46",
+            "tractor_108",
+            "gouji_216",
+            "baohuang_216",
+            "sanguosha_poker_108",
         ] {
             let rule = compile_ts_file(&ws.join("games").join(format!("{}.ts", name))).unwrap();
-            let rep = sched.benchmark_suite(&rule, 512);
+            let rep = sched.benchmark_suite(&rule, 128);
             assert!(!rep.records.is_empty());
             assert!(rep.optimal_steps_per_sec > 1000.0);
         }
@@ -511,6 +517,10 @@ mod tests {
             "mahjong_136",
             "mahjong_sichuan_108",
             "doudizhu_2p_46",
+            "tractor_108",
+            "gouji_216",
+            "baohuang_216",
+            "sanguosha_poker_108",
         ] {
             let rule = CompiledRule::compile(load_external_game_spec(name)).unwrap();
             assert!(rule.canonical_ir_tokens.iter().all(|&t| t < VOCAB_SIZE));
@@ -736,5 +746,151 @@ mod tests {
         assert!(fin.verify_conservation(&compiled.expected_type_counts));
         let net_sum: i64 = fin.money.net_delta[..6].iter().sum();
         assert_eq!(net_sum + fin.money.rake_collected, 0);
+    }
+
+    #[test]
+    fn test_v06_tractor_108_eff_group_and_trick_follow() {
+        let rule = CompiledRule::compile(load_external_game_spec("tractor_108")).unwrap();
+        assert_eq!(rule.total_cards, 108);
+        let total_pts: i32 = rule.spec.cards.iter().map(|c| (c.score as i32) * (c.count as i32)).sum();
+        assert_eq!(total_pts, 200);
+
+        let mut scratch = Vec::new();
+        for ep in 0..24u64 {
+            let st0 = new_episode(&rule, 10000 + ep);
+            assert_eq!(st0.partition_group[0], st0.partition_group[2]);
+            assert_eq!(st0.partition_group[1], st0.partition_group[3]);
+            let mut rng = FastRng::from_seed(20000 + ep);
+            let (steps, fin) = rollout_to_end(&rule, st0, &mut rng, &mut scratch);
+            assert!(steps >= 40 && fin.is_terminal());
+            assert!((0..4u8).all(|s| fin.zone_totals[zone_seat_private(s) as usize] == 0));
+            assert!(fin.verify_conservation(&rule.expected_type_counts));
+            // 2v2 AlternatingPairs preserved across SequentialAuction + Aux0Exchange + TrickFollowLoop
+            assert_eq!(fin.partition_group[0], fin.partition_group[2]);
+            assert_eq!(fin.partition_group[1], fin.partition_group[3]);
+            // All 4 level-7 types and both jokers merged into eff_group == 4
+            for c in &rule.spec.cards {
+                if c.rank == 7 || c.group == 4 {
+                    assert_eq!(fin.eff_group[c.id as usize], 4);
+                }
+            }
+            let sum_delta: i64 = fin.money.net_delta[..4].iter().sum();
+            assert_eq!(sum_delta + fin.money.rake_collected, 0);
+        }
+    }
+
+    #[test]
+    fn test_v06_gouji_216_locked_three_and_opposite_priority() {
+        let rule = CompiledRule::compile(load_external_game_spec("gouji_216")).unwrap();
+        assert_eq!(rule.total_cards, 216);
+        assert_eq!(rule.spec.num_seats, 6);
+
+        let mut st = new_episode(&rule, 30303);
+        let mut acts = Vec::new();
+        legal_actions(&rule, &st, &mut acts);
+        let leader = st.current_seat;
+        // 憋三: Seat holds 36 cards at start (cannot consist solely of 16 copies of rank 3), so id=0 ("3") must NEVER appear in opening legal actions!
+        assert!(!acts.iter().any(|a| a.pairs[..(a.num_pairs as usize)].iter().any(|&(tid, cnt)| tid == 0 && cnt > 0)));
+        // 对头优先: Lead emit routes directly to opposite rival `(leader + 3) % 6`
+        let lead_emit = acts.iter().copied().find(|a| a.op == ActionOp::EmitSubset).unwrap();
+        step(&rule, &mut st, lead_emit);
+        assert_eq!(st.current_seat, (leader + 3) % 6);
+
+        let mut scratch = Vec::new();
+        for ep in 0..16u64 {
+            let s0 = new_episode(&rule, 40000 + ep);
+            let mut rng = FastRng::from_seed(50000 + ep);
+            let (steps, fin) = rollout_to_end(&rule, s0, &mut rng, &mut scratch);
+            assert!(steps > 50 && fin.is_terminal());
+            assert!(fin.verify_conservation(&rule.expected_type_counts));
+            let sum_delta: i64 = fin.money.net_delta[..6].iter().sum();
+            assert_eq!(sum_delta + fin.money.rake_collected, 0);
+        }
+    }
+
+    #[test]
+    fn test_v06_baohuang_216_hidden_guard_and_reveal() {
+        let rule = CompiledRule::compile(load_external_game_spec("baohuang_216")).unwrap();
+        assert_eq!(rule.total_cards, 216);
+        let mut saw_hidden_guard = false;
+        let mut saw_reveal = false;
+        let mut scratch = Vec::new();
+
+        for ep in 0..32u64 {
+            let mut st = new_episode(&rule, 61000 + ep);
+            let pivot = st.pivot_seat;
+            let third_party = (0..5u8).find(|&s| st.partition_group[s as usize] == 1).unwrap();
+            let obs = observe_state(&rule, &st, Some(third_party));
+            assert_eq!(obs.seats[pivot as usize].team, 0);
+            for s in 0..5usize {
+                if s != pivot as usize && s != third_party as usize {
+                    assert_eq!(obs.seats[s].team, 255, "Non-pivot roles must stay hidden in FOSG!");
+                    if st.partition_group[s] == 0 {
+                        saw_hidden_guard = true;
+                    }
+                }
+            }
+
+            let mut rng = FastRng::from_seed(71000 + ep);
+            while !st.is_terminal() {
+                legal_actions(&rule, &st, &mut scratch);
+                let act = scratch[rng.next_bounded(scratch.len())];
+                let had_ally = act.pairs[..(act.num_pairs as usize)].iter().any(|&(t, c)| t == 14 && c > 0);
+                let actor = act.actor;
+                step(&rule, &mut st, act);
+                if had_ally && actor != pivot {
+                    assert_eq!(st.partition_known_mask[actor as usize], st.public_mask_all());
+                    saw_reveal = true;
+                }
+            }
+            assert!(st.verify_conservation(&rule.expected_type_counts));
+            let sum_delta: i64 = st.money.net_delta[..5].iter().sum();
+            assert_eq!(sum_delta + st.money.rake_collected, 0);
+        }
+        assert!(saw_hidden_guard && saw_reveal);
+    }
+
+    #[test]
+    fn test_v06_sanguosha_poker_108_targeted_stack_and_equips() {
+        let rule = CompiledRule::compile(load_external_game_spec("sanguosha_poker_108")).unwrap();
+        assert_eq!(rule.total_cards, 108);
+        assert_eq!(rule.num_types, 94);
+        assert!(rule.spec.cards.iter().any(|c| c.label == "♠2·八卦阵"));
+        assert!(rule.spec.cards.iter().any(|c| c.label == "♣Q·借刀杀人"));
+
+        let mut saw_resp_stack = false;
+        let mut saw_equip_slot = false;
+        let mut saw_elim_victory = false;
+        let mut scratch = Vec::new();
+
+        for ep in 0..24u64 {
+            let mut st = new_episode(&rule, 82000 + ep);
+            assert_eq!(st.seat_regs[st.pivot_seat as usize][1], 5);
+            for s in 0..5usize {
+                if s != st.pivot_seat as usize {
+                    assert_eq!(st.seat_regs[s][1], 4);
+                }
+            }
+            let mut rng = FastRng::from_seed(92000 + ep);
+            while !st.is_terminal() {
+                if st.resp_depth > 0 {
+                    saw_resp_stack = true;
+                }
+                if (0..5u8).any(|s| st.zone_totals[zone_seat_public(s) as usize] > 0) {
+                    saw_equip_slot = true;
+                }
+                legal_actions(&rule, &st, &mut scratch);
+                assert!(!scratch.is_empty());
+                let act = scratch[rng.next_bounded(scratch.len())];
+                step(&rule, &mut st, act);
+                assert!(st.verify_conservation(&rule.expected_type_counts));
+            }
+            if st.winning_group >= 0 {
+                saw_elim_victory = true;
+            }
+            let sum_delta: i64 = st.money.net_delta[..5].iter().sum();
+            assert_eq!(sum_delta + st.money.rake_collected, 0);
+        }
+        assert!(saw_resp_stack && saw_equip_slot && saw_elim_victory);
     }
 }

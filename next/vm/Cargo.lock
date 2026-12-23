@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "unicard-vm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "boa_engine",
  "bytemuck",

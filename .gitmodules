@@ -1,15 +1,3 @@
-[submodule "DanLM"]
-	path = thirdparty/DanLM
-	url = https://github.com/dashidhy/DanLM.git
-[submodule "FableDan"]
-	path = thirdparty/FableDan
-	url = https://github.com/lrx0716/FableDan.git
-[submodule "thirdparty/Mortal"]
-	path = thirdparty/Mortal
-	url = https://github.com/Equim-chan/Mortal
-[submodule "thirdparty/REBEL"]
-	path = thirdparty/REBEL
-	url = https://github.com/facebookresearch/REBEL
 [submodule "thirdparty/han-card-tracker"]
 	path = thirdparty/han-card-tracker
 	url = https://github.com/hey-three/han-card-tracker

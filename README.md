@@ -1,4 +1,4 @@
-# EasyCardAI — 跨平台《欢乐斗地主》/ 掼蛋视觉对弈与自博弈循环训练底座
+# EasyCardAI — 跨平台《欢乐斗地主》视觉对弈与实盘牌谱回流底座
 
 `easycardai` 采用严格的**“平台抽象层（PAL）+ 平台无关核心层”**架构：
 - **平台层（`easycard/platform/`）**：目前 macOS 原生使用苹果官方 **`ScreenCaptureKit`**（无阴影后台单窗口高速截图）+ **`CoreGraphics` (`CGWindowListCopyWindowInfo` / `CGEvent`)** + **`AppKit`** + **`Vision` (`VNRecognizeTextRequest`)**；同时内置了跨平台 **`AndroidAdbPlatformAdapter`**（支持 Jetson Thor 上的 Redroid 云手机容器及真机 ADB），并预留了 Windows（Win32）和 Linux（X11/Wayland）适配器接口。
@@ -58,21 +58,16 @@ easycardai/
 │       └── auto_player.py        # 大厅/弹窗 -> 叫抢地主 -> 加倍 -> 出牌闭环状态机
 ├── tests/
 │   └── test_easycard_base.py     # 全链路单元测试 (.venv/bin/pytest -v)
-├── thirdparty/                   # 外部开源参考与预训练资产子仓库 (Git Submodules，精简保留 6 个)
+├── thirdparty/                   # 《欢乐斗地主》运行时预训练资产子仓库 (Git Submodules，共 2 个)
 │   ├── han-card-tracker/         # 运行时依赖：提供《欢乐斗地主》YOLOv11 (11s768/11s960) 预训练识牌权重
-│   ├── DouZero_For_HLDDZ_FullAuto/ # 运行时依赖：提供 DouZero-ResNet / BidModel 预训练权重与按钮模板库
-│   ├── DanLM/                    # 核心参考：零手工特征 TinyLM 评测、掼蛋强权重与网页 UI
-│   ├── FableDan/                 # 核心参考：Llama 风格 TinyLM + DMC + NTP + Oracle Belief 训练框架
-│   ├── Mortal/                   # 核心参考：Rust 高速麻将状态机与强化学习实现
-│   └── REBEL/                    # 核心参考：通用不完全信息博弈递归信念搜索 + RL 框架
-├── next/                         # 下一代零先验通用固定牌池博弈系统 (UniCard) 设计与源码
-└── papers/                       # 奠基论文 PDF
+│   └── DouZero_For_HLDDZ_FullAuto/ # 运行时依赖：提供 DouZero-ResNet / BidModel 预训练权重与按钮模板库
+└── papers/                       # 斗地主强化学习奠基论文 PDF (DouZero / PerfectDou)
 ```
 
 ## 3. 多台电脑克隆与同步命令
 
 ```bash
-# 首次完整克隆（自动拉取 thirdparty/ 下全部 6 个子仓库）
+# 首次完整克隆（自动拉取 thirdparty/ 下全部 2 个斗地主运行时子仓库）
 gh repo clone xxnuo/easycardai -- --recurse-submodules
 
 # 补拉新增的子模块与日常同步：

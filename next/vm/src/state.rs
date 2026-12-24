@@ -117,9 +117,9 @@ pub enum ActionOp {
 }
 
 pub const MAX_SEAT_REGS: usize = 8;
-pub const MAX_CALL_FRAMES: usize = 4;
+pub const MAX_CALL_FRAMES: usize = 8;
 
-/// Fixed 4-byte subroutine / interrupt return frame (`FrameStack[0..4]`).
+/// Fixed 4-byte subroutine / interrupt return frame (`FrameStack[0..8]`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallFrame {
@@ -127,20 +127,6 @@ pub struct CallFrame {
     pub saved_actor: u8,
     pub restore_actor: bool,
     pub pad: u8,
-}
-
-/// Generic stack frame for bounded response, counter, rescue, draft & end-turn discard prompts.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResponseFrame {
-    pub kind: u8,
-    pub required_tag: u8,
-    pub source_seat: u8,
-    pub responder_seat: u8,
-    pub victim_seat: u8,
-    pub pending_card_id: u8,
-    pub pending_seats_mask: u16,
-    pub delta_reg0: i16,
 }
 
 /// Compact zero-heap action descriptor (`Copy`).
@@ -295,13 +281,7 @@ pub struct VmState {
     pub trick_best_is_dom: bool,
     pub trick_best_key: i16,
 
-    // TargetedRuleLoop bounded 3-frame response stack & turn owner
-    pub turn_owner: u8,
-    pub resp_depth: u8,
-    pub resp_stack: [ResponseFrame; 3],
-    pub last_flip_card: i16,
-
-    // Universal 4-level fixed Call / Interrupt Return Stack (`FrameStack[0..4]`)
+    // Universal 8-level fixed Call / Interrupt Return Stack (`FrameStack[0..8]`)
     pub frame_depth: u8,
     pub frame_stack: [CallFrame; MAX_CALL_FRAMES],
 
@@ -374,10 +354,6 @@ impl VmState {
             trick_best_seat: 0,
             trick_best_is_dom: false,
             trick_best_key: -999,
-            turn_owner: 0,
-            resp_depth: 0,
-            resp_stack: [ResponseFrame::default(); 3],
-            last_flip_card: -1,
             frame_depth: 0,
             frame_stack: [CallFrame::default(); MAX_CALL_FRAMES],
             step_count: 0,

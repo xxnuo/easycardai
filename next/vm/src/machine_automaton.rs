@@ -184,7 +184,9 @@ pub fn exec_keeper_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicroOp)
                     val
                 };
                 st.reg_vis[reg as usize] = resolve_vis_mask(st, vis, None, None);
-                refresh_dynamic_attrs(rule, st);
+                if (rule.dyn_attr_regs_mask & (1u16 << reg)) != 0 {
+                    refresh_dynamic_attrs(rule, st);
+                }
             }
         }
         KeeperMicroOp::SetSeatVar {
@@ -344,7 +346,6 @@ pub fn exec_random_op(rule: &CompiledRule, st: &mut VmState, op: &RandomMicroOp)
             let pivot = perm[0] as u8;
             st.pivot_seat = pivot;
             st.current_seat = pivot;
-            st.turn_owner = pivot;
             for (role_idx, &seat_usize) in perm[..n].iter().enumerate() {
                 st.partition_group[seat_usize] = role_groups.get(role_idx).copied().unwrap_or(0);
                 st.partition_known_mask[seat_usize] = if role_idx == 0 && *pivot_public {
@@ -390,7 +391,100 @@ pub fn exec_random_op(rule: &CompiledRule, st: &mut VmState, op: &RandomMicroOp)
             } else if (reg as usize) < MAX_REGS {
                 st.regs[reg as usize] = rolled;
                 st.reg_vis[reg as usize] = resolve_vis_mask(st, vis, None, None);
-                refresh_dynamic_attrs(rule, st);
+                if (rule.dyn_attr_regs_mask & (1u16 << reg)) != 0 {
+                    refresh_dynamic_attrs(rule, st);
+                }
+            }
+        }
+        &RandomMicroOp::DrawBox {
+            from_box,
+            to_box,
+            recycle_from_box,
+            count,
+            vis,
+            out_last_type_var,
+        } => {
+            let cnt = crate::machine_isa::eval_var_operand(rule, st, count, None)
+                .clamp(0, MAX_CARDS as i32) as usize;
+            let (src_z, src_owner) = resolve_box_addr(rule, st, from_box, None);
+            let (dst_z, dst_owner) = resolve_box_addr(rule, st, to_box, None);
+            let kmask = resolve_vis_mask(st, vis, src_owner, dst_owner);
+            let mut last_tid: Option<u8> = None;
+
+            for _ in 0..cnt {
+                let mut picked: Option<usize> = None;
+                if src_z == ZONE_SOURCE && (st.source_cursor as usize) < (st.source_end as usize) {
+                    let cur = st.source_cursor as usize;
+                    st.source_cursor += 1;
+                    if st.instances[cur].zone_id == ZONE_SOURCE {
+                        picked = Some(cur);
+                    }
+                }
+                if picked.is_none() {
+                    if st.zone_totals[src_z as usize] == 0 {
+                        if let Some(rbox) = recycle_from_box {
+                            let (rz, _) = resolve_box_addr(rule, st, rbox, None);
+                            if rz != src_z && st.zone_totals[rz as usize] > 0 {
+                                let mut r_idxs = [0u16; MAX_CARDS];
+                                let mut r_len = 0usize;
+                                for idx in 0..(st.num_cards as usize) {
+                                    if st.instances[idx].zone_id == rz {
+                                        r_idxs[r_len] = idx as u16;
+                                        r_len += 1;
+                                    }
+                                }
+                                for i in (1..r_len).rev() {
+                                    let j = rng.next_bounded(i + 1);
+                                    r_idxs.swap(i, j);
+                                }
+                                for (ord, &iu16) in r_idxs[..r_len].iter().enumerate() {
+                                    let idx = iu16 as usize;
+                                    let bgrp = (st.instances[idx].back_group as usize).min(15);
+                                    move_inst_direct_public(st, idx, src_z, 0);
+                                    st.instances[idx].site_id = ord as u16;
+                                    st.instances[idx].known_mask = 0;
+                                    st.instances[idx].public_feasible = rule.back_domain_masks[bgrp];
+                                }
+                            }
+                        }
+                    }
+                    let avail = st.zone_totals[src_z as usize] as usize;
+                    if avail > 0 {
+                        let nth = rng.next_bounded(avail);
+                        let mut seen = 0usize;
+                        for idx in 0..(st.num_cards as usize) {
+                            if st.instances[idx].zone_id == src_z {
+                                if seen == nth {
+                                    picked = Some(idx);
+                                    break;
+                                }
+                                seen += 1;
+                            }
+                        }
+                    }
+                }
+                let Some(idx) = picked else {
+                    break;
+                };
+                last_tid = Some(st.instances[idx].type_id);
+                if src_z != dst_z {
+                    let dst_site =
+                        crate::machine_isa::compute_dst_site_id(st, dst_z, SiteSel::Any);
+                    move_inst_direct_public(st, idx, dst_z, kmask);
+                    st.instances[idx].site_id = dst_site;
+                } else {
+                    st.instances[idx].known_mask |= kmask;
+                }
+            }
+            if let Some(out_var) = out_last_type_var {
+                crate::machine_isa::write_var_dest(
+                    rule,
+                    st,
+                    out_var,
+                    last_tid.map_or(-1, |t| t as i32),
+                    None,
+                    None,
+                );
             }
         }
     }

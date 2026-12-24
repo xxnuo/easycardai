@@ -1,15 +1,15 @@
-//! `unigame-vm` v0.9: Pure Zero-Game-Prior Universal Imperfect-Information Game Virtual Machine
-//! built on 5 computer-science primitives and strictly 7 pure RISC/VPU `BlockKind`s
+//! `unigame-vm` v1.0.0 (Frozen ISA): Pure Zero-Game-Prior Universal Imperfect-Information Game Virtual Machine
+//! built on 5 computer-science primitives, strictly 7 pure RISC `BlockKind`s + 3 mathematical set-solver VPUs
 //! (`GuardJump`, `KeeperOp`, `RandomOp`, `PlayerSelect`, `CallSub`, `RetSub`, `PlayerYield`),
-//! an external TypeScript standard library (`stdlib/*.ts`), and a `|V| = 1024` Pure-Integer Model Tokenizer.
+//! external TypeScript `stdlib/*.ts`, zero-copy `BatchEnv` C-ABI tensor bridge, and `|V| = 1024` pure-integer tokenizer.
 
 pub mod compiler;
+pub mod ffi;
 pub mod gpu_wgpu;
 pub mod ir;
 pub mod machine;
 pub mod machine_automaton;
 pub mod machine_isa;
-pub mod machine_targeted;
 pub mod machine_trick;
 pub mod money;
 pub mod pattern;
@@ -955,7 +955,7 @@ mod tests {
             }
             let mut rng = FastRng::from_seed(92000 + ep);
             while !st.is_terminal() {
-                if st.resp_depth > 0 {
+                if st.frame_depth > 0 {
                     saw_resp_stack = true;
                 }
                 if (0..5u8).any(|s| st.zone_totals[zone_seat_public(s) as usize] > 0) {
@@ -1375,4 +1375,56 @@ mod tests {
         assert_eq!(gpu_count, 8, "all 8 <=4-seat VPU games must be GPU-compatible");
     }
 
+    #[test]
+    fn test_v10_zero_copy_batch_ffi_and_pure_3_vpu_isa() {
+        use std::sync::Arc;
+        use crate::ffi::{BatchEnv, ACTION_TOKEN_STRIDE};
+        use crate::tokenizer::VOCAB_SIZE;
+
+        let ws = locate_workspace_root(None);
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(ws.join("games"))
+            .expect("read games dir")
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ts"))
+            .collect();
+        paths.sort();
+        assert_eq!(paths.len(), 14);
+
+        let (b, seq_cap, act_cap) = (8usize, 768usize, 64usize);
+        let mut obs_tokens = vec![0u16; b * seq_cap];
+        let mut obs_lens = vec![0u16; b];
+        let mut act_tokens = vec![0u16; b * act_cap * ACTION_TOKEN_STRIDE];
+        let mut legal_mask = vec![0u8; b * act_cap];
+        let mut num_legal = vec![0u16; b];
+        let mut cur_seat = vec![0u8; b];
+        let mut act_idx = vec![0u16; b];
+        let mut rewards = vec![0.0f32; b * MAX_SEATS];
+        let mut dones = vec![0u8; b];
+        let mut win_grp = vec![-1i8; b];
+
+        for path in &paths {
+            let rule = Arc::new(compile_ts_file(path).expect("compile ts"));
+            let mut env = BatchEnv::new(Arc::clone(&rule), b, 0x1000_2027, seq_cap, act_cap, true);
+            for step_k in 0..32usize {
+                env.encode_into(
+                    &mut obs_tokens,
+                    &mut obs_lens,
+                    &mut act_tokens,
+                    &mut legal_mask,
+                    &mut num_legal,
+                    &mut cur_seat,
+                );
+                for i in 0..b {
+                    let olen = obs_lens[i] as usize;
+                    assert!((16..=seq_cap).contains(&olen));
+                    let nleg = num_legal[i] as usize;
+                    assert!(nleg >= 1);
+                    act_idx[i] = ((step_k + i * 3) % nleg) as u16;
+                }
+                assert!(obs_tokens.iter().all(|&t| t < VOCAB_SIZE));
+                assert!(act_tokens.iter().all(|&t| t < VOCAB_SIZE));
+                env.step_into(&act_idx, true, &mut rewards, &mut dones, &mut win_grp);
+            }
+        }
+    }
 }

@@ -1,6 +1,6 @@
 import {
   Block, Box, Count, Dest, Guard, Op, Seat, Selector,
-  type BlockSpec, type CountSource, type DiscreteOptionSpec, type MatrixSettleSpec,
+  type BlockSpec, type CountSource, type DiscreteOptionSpec, type MatrixSettleSpec, type VarOperand,
 } from "./core";
 
 export type LoopTransferSpec = MatrixSettleSpec;
@@ -356,8 +356,6 @@ export const Flows = {
       const bid = `${id}_pr${i}`;
       steps.push({ id: bid, mk: (nxt) => Block.keeperOp(bid, { op: { SetSeatVar: { target: { OneSeat: Seat.pivot() }, reg, val, add: false, vis: "PublicAll" } }, nextBlock: nxt }) });
     });
-    const slotsId = `${id}_slots`;
-    steps.push({ id: slotsId, mk: (nxt) => Block.keeperOp(slotsId, { op: "InitPersistentSlots", nextBlock: nxt }) });
     return steps.map((s, idx) => s.mk(idx + 1 < steps.length ? steps[idx + 1].id : opts.nextBlock));
   },
 
@@ -548,36 +546,45 @@ export const Flows = {
     ];
   },
 
-  targetedRuleLoop(id: string, opts: {
-    readonly turnDrawCount?: number;
-    readonly dyingRescueTag: number;
-    readonly bountyDrawOnGroup1Elim?: number;
-    readonly wipePivotOnGroup0Elim?: boolean;
-    readonly unitStake: number;
-  }): BlockSpec[] {
-    const td = opts.turnDrawCount ?? 2;
-    const dr = opts.dyingRescueTag;
-    const bd = opts.bountyDrawOnGroup1Elim ?? 3;
-    const wp = opts.wipePivotOnGroup0Elim ?? true;
-    const us = opts.unitStake;
-    return [
-      Block.keeperOp(id, { op: { BeginTargetedTurn: { turn_draw_count: td, dying_rescue_tag: dr, bounty_draw_on_group1_elim: bd, wipe_pivot_on_group0_elim: wp, unit_stake: us } }, nextBlock: `${id}_cterm` }),
-      Block.guardJump(`${id}_cterm`, { cond: Guard.cmpVars("Ne", Op.isTerminalState(), Op.const(0)), thenBlock: `${id}_halt`, elseBlock: `${id}_cresp` }),
-      Block.guardJump(`${id}_cresp`, { cond: Guard.cmpVars("Gt", Op.respDepth(), Op.const(0)), thenBlock: `${id}_yresp`, elseBlock: `${id}_cend` }),
-      Block.playerYield(`${id}_yresp`, {
-        schedule: { Single: Seat.current() },
-        domain: { VpuTargetedResponse: { turn_draw_count: td, dying_rescue_tag: dr, bounty_draw_on_group1_elim: bd, wipe_pivot_on_group0_elim: wp, unit_stake: us } },
-        nextBlock: `${id}_cterm`,
-      }),
-      Block.guardJump(`${id}_cend`, { cond: Guard.cmpVars("Eq", Op.lastActionTier(), Op.const(255)), thenBlock: `${id}_next`, elseBlock: `${id}_yact` }),
-      Block.playerYield(`${id}_yact`, {
-        schedule: { Single: Seat.current() },
-        domain: { VpuTargetedActive: { dying_rescue_tag: dr, bounty_draw_on_group1_elim: bd, wipe_pivot_on_group0_elim: wp, unit_stake: us } },
-        nextBlock: `${id}_cterm`,
-      }),
-      Block.keeperOp(`${id}_next`, { op: "AdvanceTargetedOwner", nextBlock: id }),
-      Block.keeperOp(`${id}_halt`, { op: { SetTerminal: { winning_group_var: null } }, nextBlock: "HALT" }),
-    ];
+  /**
+   * Emits a balanced `O(log K)` `GuardJump(CmpVars)` dispatch tree over any integer `VarOperand`.
+   * Entry block has ID `id`; unmatched values jump to `defaultBlock`.
+   */
+  switchVar(
+    id: string,
+    operand: VarOperand,
+    cases: readonly (readonly [number, string])[],
+    defaultBlock: string
+  ): BlockSpec[] {
+    const sorted = [...cases].sort((a, b) => a[0] - b[0]);
+    if (sorted.length === 0) {
+      return [Block.guardJump(id, { cond: Guard.cmpVars("Eq", Op.const(0), Op.const(0)), thenBlock: defaultBlock, elseBlock: defaultBlock })];
+    }
+    const out: BlockSpec[] = [];
+    const emitRange = (nodeId: string, lo: number, hi: number): void => {
+      if (lo === hi) {
+        const [val, target] = sorted[lo];
+        out.push(Block.guardJump(nodeId, {
+          cond: Guard.cmpVars("Eq", operand, Op.const(val)),
+          thenBlock: target,
+          elseBlock: defaultBlock,
+        }));
+        return;
+      }
+      const mid = (lo + hi) >> 1;
+      const midVal = sorted[mid][0];
+      const leftId = `${nodeId}_L`;
+      const rightId = `${nodeId}_R`;
+      out.push(Block.guardJump(nodeId, {
+        cond: Guard.cmpVars("Le", operand, Op.const(midVal)),
+        thenBlock: leftId,
+        elseBlock: rightId,
+      }));
+      emitRange(leftId, lo, mid);
+      emitRange(rightId, mid + 1, hi);
+    };
+    emitRange(id, 0, sorted.length - 1);
+    return out;
   },
 } as const;
 
@@ -590,5 +597,8 @@ export const Transfers = {
   },
   capturedScoreDiff(stakePerPoint: number): MatrixSettleSpec {
     return { CapturedScoreDiff: { stake_per_point: stakePerPoint } };
+  },
+  winningGroupZeroSum(winningGroup: VarOperand, unitStake: number): MatrixSettleSpec {
+    return { WinningGroupZeroSum: { winning_group: winningGroup, unit_stake: unitStake } };
   },
 } as const;

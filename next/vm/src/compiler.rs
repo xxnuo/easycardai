@@ -29,7 +29,7 @@ pub struct CompiledRule {
     pub distinct_ranks: Vec<i16>,
     pub group_coord_mask: Vec<[u128; 32]>,
     pub any_coord_mask: [u128; 32],
-    pub behavior_table: [Option<CardBehaviorKind>; MAX_TYPES],
+    pub dyn_attr_regs_mask: u16,
     pub gpu_compatible: bool,
     pub canonical_ir_tokens: Vec<u16>,
     pub rule_probe: [f32; 16],
@@ -89,14 +89,40 @@ impl CompiledRule {
             }
         }
 
-        let mut behavior_table = [None; MAX_TYPES];
-        for r in &spec.behavior_rules {
-            if (r.card_id as usize) < MAX_TYPES {
-                behavior_table[r.card_id as usize] = Some(r.behavior);
+        let mut dyn_attr_regs_mask = 0u16;
+        match &spec.wild_selector {
+            WildSelector::MatchGroupAndRankReg { reg, .. }
+            | WildSelector::MatchRankReg { reg } => {
+                if (*reg as usize) < MAX_REGS {
+                    dyn_attr_regs_mask |= 1u16 << *reg;
+                }
+            }
+            _ => {}
+        }
+        if let RankRemap::MatchRankReg { reg, .. } = spec.rank_remap {
+            if (reg as usize) < MAX_REGS {
+                dyn_attr_regs_mask |= 1u16 << reg;
+            }
+        }
+        if let GroupRemap::MergeToTarget {
+            match_group_reg,
+            match_rank_reg,
+            ..
+        } = &spec.group_remap
+        {
+            if let Some(r) = *match_group_reg {
+                if (r as usize) < MAX_REGS {
+                    dyn_attr_regs_mask |= 1u16 << r;
+                }
+            }
+            if let Some(r) = *match_rank_reg {
+                if (r as usize) < MAX_REGS {
+                    dyn_attr_regs_mask |= 1u16 << r;
+                }
             }
         }
 
-        let mut has_cpu_only_block = !spec.behavior_rules.is_empty();
+        let mut has_cpu_only_block = false;
         let mut has_vpu_main_kernel = false;
         for blk in &spec.blocks {
             match &blk.kind {
@@ -119,8 +145,7 @@ impl CompiledRule {
                         | YieldDomain::VpuPartitionClaim { .. } => {}
                         YieldDomain::BoardSite { .. }
                         | YieldDomain::VpuGroupTrickPlay { .. }
-                        | YieldDomain::VpuTargetedActive { .. }
-                        | YieldDomain::VpuTargetedResponse { .. } => {
+                        | YieldDomain::BoxItemTarget { .. } => {
                             has_cpu_only_block = true;
                         }
                     }
@@ -143,15 +168,16 @@ impl CompiledRule {
                     | KeeperMicroOp::QuerySitePiece { .. }
                     | KeeperMicroOp::ResetTrickRound { .. }
                     | KeeperMicroOp::CompleteTrickRound
-                    | KeeperMicroOp::InitPersistentSlots
-                    | KeeperMicroOp::BeginTargetedTurn { .. }
-                    | KeeperMicroOp::AdvanceTargetedOwner => {
+                    | KeeperMicroOp::EliminateSeat { .. } => {
                         has_cpu_only_block = true;
                     }
                     _ => {}
                 },
                 BlockKind::RandomOp { op, .. } => {
-                    if matches!(op, RandomMicroOp::PermutePartitions { .. }) {
+                    if matches!(
+                        op,
+                        RandomMicroOp::PermutePartitions { .. } | RandomMicroOp::DrawBox { .. }
+                    ) {
                         has_cpu_only_block = true;
                     }
                 }
@@ -184,7 +210,7 @@ impl CompiledRule {
             distinct_ranks,
             group_coord_mask,
             any_coord_mask,
-            behavior_table,
+            dyn_attr_regs_mask,
             gpu_compatible,
             canonical_ir_tokens: Vec::new(),
             rule_probe,
@@ -352,25 +378,23 @@ impl CompiledRule {
         };
 
         let check_seat_ref = |sr: SeatRef, ctx: &str| -> Result<(), String> {
-            if let SeatRef::Fixed(s) = sr {
-                if s >= spec.num_seats {
+            match sr {
+                SeatRef::Fixed(s) if s >= spec.num_seats => {
                     return Err(format!(
                         "Pass1 Error in block '{}': SeatRef::Fixed({}) >= num_seats {}",
                         ctx, s, spec.num_seats
                     ));
                 }
+                SeatRef::FromGlobalVar(r) if (r as usize) >= MAX_REGS => {
+                    return Err(format!(
+                        "Pass1 Error in block '{}': SeatRef::FromGlobalVar({}) >= MAX_REGS {}",
+                        ctx, r, MAX_REGS
+                    ));
+                }
+                _ => {}
             }
             Ok(())
         };
-
-        for r in &spec.behavior_rules {
-            if (r.card_id as usize) >= k_types {
-                return Err(format!(
-                    "Pass1 Error: behavior_rules card_id {} >= {}",
-                    r.card_id, k_types
-                ));
-            }
-        }
 
         let mut edges = Vec::with_capacity(spec.blocks.len());
         for blk in &spec.blocks {
@@ -547,13 +571,14 @@ impl CompiledRule {
         let is_readonly_zero_step = |k: &BlockKind| matches!(k, BlockKind::GuardJump { .. });
         for start_pc in 0..spec.blocks.len() {
             if is_readonly_zero_step(&spec.blocks[start_pc].kind) {
-                let mut stack = vec![(start_pc as u8, 0u128)];
+                let mut stack = vec![(start_pc as u8, [0u64; 4])];
                 while let Some((cur, visited_mask)) = stack.pop() {
                     if cur == BLOCK_HALT {
                         continue;
                     }
-                    let bit = 1u128 << (cur as usize);
-                    if (visited_mask & bit) != 0 {
+                    let word = (cur as usize) >> 6;
+                    let bit = 1u64 << ((cur as usize) & 63);
+                    if (visited_mask[word] & bit) != 0 {
                         return Err(format!(
                             "Pass1 Error: cycle detected in zero-step blocks involving '{}'",
                             spec.blocks[cur as usize].id
@@ -561,7 +586,8 @@ impl CompiledRule {
                     }
                     if is_readonly_zero_step(&spec.blocks[cur as usize].kind) {
                         let (t_pc, e_pc) = edges[cur as usize];
-                        let next_mask = visited_mask | bit;
+                        let mut next_mask = visited_mask;
+                        next_mask[word] |= bit;
                         stack.push((t_pc, next_mask));
                         stack.push((e_pc, next_mask));
                     }

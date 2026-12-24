@@ -222,3 +222,12 @@ pub struct VmAction {
 4. **Fixture-D（吃墩跟花色 + 动态主花色 + 断门演绎）**：52 张牌，`MemSlot[LEAD]` 跟花色约束與 `Precedence` 赢墩（验证未跟花色时 `Belief-SG` `public_feasible` 自动抹零该花色位）；
 5. **Fixture-E（同步屏障 + 摸打抢牌中断 + 完全覆盖划分）**：108/136 张牌，开局同步盲换 3 张（`SimultaneousBarrier`），`胡 > 杠/碰 > 吃` 抢牌窗口（`PriorityClaimWindow`）与 `ExactPartitionMatcher` + 点炮单赔/自摸众赔；
 6. **Fixture-F（多人筹码托管池 + All-in 边池切分）**：`2..9` 可变人数，`EscrowPot` 主/边池自动切分与 `Out` 弃牌状态机。
+
+
+## 6. `v1.0.0` 冻结版指令集与零拷贝张量桥接定型记录
+
+1. **指令集最终收敛（7 RISC 基本块 + 4 标量/关系交互域 + 3 数学集合 VPU）**：
+   - 控制流层仅保留 `GuardJump`、`KeeperOp`、`RandomOp`、`PlayerSelect`、`CallSub`、`RetSub`、`PlayerYield`（8 层 `FrameStack`，`SeatRef::FromGlobalVar` 寄存器间接座位寻址，`dyn_attr_regs_mask` O(1) 动态属性刷新短路与空容器 O(1) 位点查询短路）。
+   - 彻底删除 `src/machine_targeted.rs`、`CardBehaviorKind` 与 `ResponseFrame` 影子栈，卡牌静态扩展属性统一为 `CardDef.attrs: [i16; 4]` 整数 ROM 列，配合通用关系选择域 `YieldDomain::BoxItemTarget` 与容器抽样回收指令 `RandomMicroOp::DrawBox` 在外部 TypeScript 完成全部定向交互、装备落位与多级响应栈。
+2. **零拷贝批量张量 C-ABI（`libunigame_vm.so`）**：
+   - `unigame_batch_encode` 并行编码 `[B, max_seq_len]` `uint16` 观测序列（严格落于闭集 `0..1024`）、`[B, max_actions, 16]` `uint16` 候选动作 Token 与 `[B, max_actions]` `uint8` 合法掩码，零字符串分配，供 PyTorch / NumPy / C++ 搜索器直连。

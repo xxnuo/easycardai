@@ -1,8 +1,8 @@
 /**
- * `stdlib/core.ts` — Pure 5 Computer-Science Primitives Interface for `unigame-vm` v0.7.
+ * `stdlib/core.ts` — Pure 5 Computer-Science Primitives Interface for `unigame-vm` v1.0.0 (Frozen ISA).
  *
  * Primitives: `Piece` (`Card`), Permissioned `Box` (`Zone`), Scoped/Carry `Var` & `Money`,
- * `Matcher` (`ItemSelector` & `Pattern`), and 3-Role (`keeper` / `random` / `player`) `Block` Automaton.
+ * `Matcher` (`ItemSelector` & `Pattern`), and 3-Role (`keeper` / `random` / `player`) 7-Block RISC Automaton.
  * Contains ZERO domain-specific game names, keywords, or hardcoded rule branches.
  */
 
@@ -39,6 +39,7 @@ export interface CardDef {
   readonly rank: number;
   readonly coords: readonly [number, number];
   readonly score: number;
+  readonly attrs: readonly [number, number, number, number];
   readonly count: number;
   readonly back_group: number;
 }
@@ -50,6 +51,7 @@ export interface CardInput {
   readonly rank: number;
   readonly coords?: readonly [number, number];
   readonly score?: number;
+  readonly attrs?: readonly [number, number, number, number];
   readonly count?: number;
   readonly backGroup?: number;
 }
@@ -83,6 +85,7 @@ export const Card = {
       "rank",
       "coords",
       "score",
+      "attrs",
       "count",
       "backGroup",
     ]);
@@ -94,6 +97,7 @@ export const Card = {
     const score = input.score ?? 0;
     const backGroup = input.backGroup ?? 0;
     const coords = input.coords ?? [-1, -1];
+    const attrs = input.attrs ?? [0, 0, 0, 0];
     assertInt("Card.def", "group", group, -1, 31);
     assertInt("Card.def", "rank", input.rank, -32, 256);
     assertInt("Card.def", "count", count, 1, 64);
@@ -102,8 +106,12 @@ export const Card = {
     if (!Array.isArray(coords) || coords.length !== 2) {
       throw new TypeError("Card.def: 'coords' must be a [number, number] tuple");
     }
+    if (!Array.isArray(attrs) || attrs.length !== 4) {
+      throw new TypeError("Card.def: 'attrs' must be a 4-integer tuple");
+    }
     assertInt("Card.def", "coords[0]", coords[0], -1, 31);
     assertInt("Card.def", "coords[1]", coords[1], -1, 31);
+    for (let i = 0; i < 4; i++) assertInt("Card.def", `attrs[${i}]`, attrs[i], -32000, 32000);
     return {
       id: input.id ?? 0,
       label: input.label,
@@ -111,6 +119,7 @@ export const Card = {
       rank: input.rank,
       coords: [coords[0], coords[1]],
       score,
+      attrs: [attrs[0], attrs[1], attrs[2], attrs[3]],
       count,
       back_group: backGroup,
     };
@@ -685,7 +694,8 @@ export type SeatRef =
   | { readonly Fixed: number }
   | "CurrentActor"
   | "PivotSeat"
-  | { readonly PriorOrderIndex: number };
+  | { readonly PriorOrderIndex: number }
+  | { readonly FromGlobalVar: number };
 
 export const Seat = {
   fixed(seat: number): SeatRef {
@@ -701,6 +711,10 @@ export const Seat = {
   priorOrder(relIdx: number): SeatRef {
     assertInt("Seat.priorOrder", "relIdx", relIdx, -10, 9);
     return { PriorOrderIndex: relIdx };
+  },
+  fromVar(reg: number): SeatRef {
+    assertInt("Seat.fromVar", "reg", reg, 0, 15);
+    return { FromGlobalVar: reg };
   },
 } as const;
 
@@ -752,9 +766,14 @@ export type VarOperand =
   | { readonly EmitCount: SeatRef }
   | "NonPivotEmitSum"
   | "TrickPlaysTaken"
-  | "RespDepth"
   | "InterruptPendingCount"
-  | "IsTerminalState";
+  | "IsTerminalState"
+  | { readonly CardAttr: { readonly type_reg: number; readonly col: number } }
+  | { readonly IsSeatActive: SeatRef }
+  | { readonly NextActiveSeat: SeatRef }
+  | "ActiveSeatCount"
+  | { readonly ActiveGroupCount: number }
+  | { readonly BoxHasAttrCol: { readonly box_addr: BoxAddr; readonly col: number; readonly val: number } };
 
 export const Op = {
   const(v: number): VarOperand { return { Const: v }; },
@@ -778,9 +797,14 @@ export const Op = {
   emitCount(seat: SeatRef): VarOperand { return { EmitCount: seat }; },
   nonPivotEmitSum(): VarOperand { return "NonPivotEmitSum"; },
   trickPlaysTaken(): VarOperand { return "TrickPlaysTaken"; },
-  respDepth(): VarOperand { return "RespDepth"; },
   interruptPendingCount(): VarOperand { return "InterruptPendingCount"; },
   isTerminalState(): VarOperand { return "IsTerminalState"; },
+  cardAttr(typeReg: number, col: number): VarOperand { return { CardAttr: { type_reg: typeReg, col } }; },
+  isSeatActive(seat: SeatRef): VarOperand { return { IsSeatActive: seat }; },
+  nextActiveSeat(seat: SeatRef): VarOperand { return { NextActiveSeat: seat }; },
+  activeSeatCount(): VarOperand { return "ActiveSeatCount"; },
+  activeGroupCount(grp: number): VarOperand { return { ActiveGroupCount: grp }; },
+  boxHasAttrCol(boxAddr: BoxAddr, col: number, val: number): VarOperand { return { BoxHasAttrCol: { box_addr: boxAddr, col, val } }; },
 } as const;
 
 export type VarDest =
@@ -935,7 +959,8 @@ export type MatrixSettleSpec =
         readonly score_step?: number;
         readonly unit_stake: number;
       };
-    };
+    }
+  | { readonly WinningGroupZeroSum: { readonly winning_group: VarOperand; readonly unit_stake: number } };
 
 export type KeeperMicroOp =
   | { readonly SetGlobalVar: { readonly reg: number; readonly val: number; readonly add: boolean; readonly vis: BoxVisSpec } }
@@ -976,17 +1001,7 @@ export type KeeperMicroOp =
   | { readonly PreparePartitionClaimInterrupt: { readonly chain_groups_mask: number; readonly chain_next_seat_only: boolean; readonly allow_triplet_claim: boolean; readonly allow_quad_claim: boolean } }
   | { readonly ResetTrickRound: { readonly set_leader_to_pivot?: boolean } }
   | "CompleteTrickRound"
-  | "InitPersistentSlots"
-  | {
-      readonly BeginTargetedTurn: {
-        readonly turn_draw_count?: number;
-        readonly dying_rescue_tag?: number;
-        readonly bounty_draw_on_group1_elim?: number;
-        readonly wipe_pivot_on_group0_elim?: boolean;
-        readonly unit_stake: number;
-      };
-    }
-  | "AdvanceTargetedOwner";
+  | { readonly EliminateSeat: { readonly seat: SeatRef } };
 
 export type YieldSchedule =
   | { readonly Single: SeatRef }
@@ -997,6 +1012,30 @@ export type SiteFilter =
   | "EmptyOnly"
   | "OccupiedOnly"
   | { readonly AdjacentAlongEdges: { readonly box_decl_slot: number; readonly per_seat?: boolean; readonly from_site_var: VarOperand; readonly allow_occupied?: boolean } };
+
+export type TargetScope =
+  | "SelfSeat"
+  | "OtherActive"
+  | "OtherActiveNonEmpty"
+  | { readonly OtherActiveWithPublicSite: { readonly site: number; readonly occupied: boolean; readonly require_subtarget_within_reg?: number | null } }
+  | { readonly EmptyPublicSiteFromAttr1: { readonly self_only?: boolean } };
+
+export type DistLimit =
+  | "Unbounded"
+  | { readonly MaxConst: number }
+  | { readonly MaxActorSeatVar: number };
+
+export interface ItemTargetFilter {
+  readonly match_attr0: number;
+  readonly actor_reg_lt_reg?: readonly [number, number] | null;
+  readonly actor_reg_lt_const?: readonly [number, number] | null;
+  readonly bypass_nonzero_reg?: number | null;
+  readonly target_scope?: TargetScope;
+  readonly dist_limit?: DistLimit;
+  readonly dist_out_mod_reg?: number | null;
+  readonly dist_in_mod_reg?: number | null;
+  readonly install_to_target_public_site_attr1?: boolean;
+}
 
 export type YieldDomain =
   | { readonly IntRange: { readonly min_val: VarOperand; readonly max_val: VarOperand; readonly step_unit?: number; readonly allow_pass?: boolean; readonly out_var: VarDest } }
@@ -1015,20 +1054,16 @@ export type YieldDomain =
   | { readonly VpuPartitionClaim: { readonly chain_groups_mask: number; readonly chain_next_seat_only: boolean; readonly allow_triplet_claim: boolean; readonly allow_quad_claim: boolean } }
   | { readonly VpuGroupTrickPlay: { readonly dominant_group: number } }
   | {
-      readonly VpuTargetedActive: {
-        readonly dying_rescue_tag?: number;
-        readonly bounty_draw_on_group1_elim?: number;
-        readonly wipe_pivot_on_group0_elim?: boolean;
-        readonly unit_stake: number;
-      };
-    }
-  | {
-      readonly VpuTargetedResponse: {
-        readonly turn_draw_count?: number;
-        readonly dying_rescue_tag?: number;
-        readonly bounty_draw_on_group1_elim?: number;
-        readonly wipe_pivot_on_group0_elim?: boolean;
-        readonly unit_stake: number;
+      readonly BoxItemTarget: {
+        readonly from_box: BoxAddr;
+        readonly to_box: BoxAddr;
+        readonly vis?: BoxVisSpec;
+        readonly allow_pass?: boolean;
+        readonly dynamic_attr_filter?: readonly [number, VarOperand] | null;
+        readonly filters?: readonly ItemTargetFilter[];
+        readonly out_card_var: VarDest;
+        readonly out_target_var?: VarDest | null;
+        readonly out_subtarget_var?: VarDest | null;
       };
     };
 
@@ -1044,7 +1079,17 @@ export type RandomMicroOp =
       };
     }
   | "RedealEpisode"
-  | { readonly PermutePartitions: { readonly role_groups: readonly number[]; readonly pivot_public?: boolean } };
+  | { readonly PermutePartitions: { readonly role_groups: readonly number[]; readonly pivot_public?: boolean } }
+  | {
+      readonly DrawBox: {
+        readonly from_box: BoxAddr;
+        readonly to_box: BoxAddr;
+        readonly recycle_from_box?: BoxAddr | null;
+        readonly count: VarOperand;
+        readonly vis?: BoxVisSpec;
+        readonly out_last_type_var?: VarDest | null;
+      };
+    };
 
 export type BlockKind =
   | {
@@ -1073,25 +1118,6 @@ export type BlockKind =
   | { readonly CallSub: { readonly target_block: string; readonly return_block: string; readonly restore_actor?: boolean } }
   | { readonly RetSub: { readonly fallback_block?: string } }
   | { readonly PlayerYield: { readonly schedule: YieldSchedule; readonly domain: YieldDomain; readonly next_block: string } };
-
-export type CardBehaviorKind =
-  | { readonly LimitedStrike: { readonly rate_limit: number; readonly blocked_by_defense2_groups_mask: number; readonly prompt_tag: number; readonly delta_reg0: number } }
-  | { readonly ResponseOnly: { readonly response_tag: number } }
-  | { readonly RestoreReg0: { readonly delta_reg0: number; readonly rescue_tag: number } }
-  | { readonly InstallPersistentSlot: { readonly slot_id: number; readonly reg_idx: number; readonly reg_val: number; readonly unlimited_rate: boolean } }
-  | { readonly DrawCards: { readonly count: number; readonly counter_tag: number } }
-  | { readonly ExtractFromTarget: { readonly max_distance: number; readonly take_to_actor: boolean; readonly counter_tag: number } }
-  | { readonly AlternatingContest: { readonly prompt_tag: number; readonly delta_reg0: number; readonly counter_tag: number } }
-  | { readonly BroadcastPromptOthers: { readonly prompt_tag: number; readonly delta_reg0: number; readonly counter_tag: number } }
-  | { readonly BroadcastRestoreAll: { readonly delta_reg0: number; readonly counter_tag: number } }
-  | { readonly RevealAndDraftAll: { readonly counter_tag: number } }
-  | { readonly DelegateSlot0Strike: { readonly prompt_tag: number; readonly delta_reg0: number; readonly counter_tag: number } }
-  | { readonly AttachDelayedFlip: { readonly slot_id: number; readonly self_target: boolean; readonly max_distance: number; readonly trigger_groups_mask: number; readonly trigger_min_rank: number; readonly trigger_max_rank: number; readonly skip_play_phase: boolean; readonly trigger_delta_reg0: number; readonly rotate_on_no_trigger: boolean; readonly counter_tag: number } };
-
-export interface CardBehaviorRule {
-  readonly card_id: number;
-  readonly behavior: CardBehaviorKind;
-}
 
 export interface BlockSpec {
   readonly id: string;
@@ -1203,7 +1229,6 @@ export interface VmProgramSpec {
   readonly group_remap: GroupRemap;
   readonly subset_patterns: readonly SubsetPatternSpec[];
   readonly partition_patterns: readonly PartitionPatternSpec[];
-  readonly behavior_rules: readonly CardBehaviorRule[];
   readonly setup: SetupSpec;
   readonly blocks: readonly BlockSpec[];
 }
@@ -1220,7 +1245,6 @@ export interface ProgramInput {
   readonly groupRemap?: GroupRemap;
   readonly subsetPatterns?: readonly SubsetPatternSpec[];
   readonly partitionPatterns?: readonly PartitionPatternSpec[];
-  readonly behaviorRules?: readonly CardBehaviorRule[];
   readonly setup: SetupSpec;
   readonly blocks: readonly (BlockSpec | readonly BlockSpec[])[];
 }
@@ -1238,7 +1262,6 @@ export function defineProgram(cfg: ProgramInput): VmProgramSpec {
     "groupRemap",
     "subsetPatterns",
     "partitionPatterns",
-    "behaviorRules",
     "setup",
     "blocks",
   ]);
@@ -1265,7 +1288,6 @@ export function defineProgram(cfg: ProgramInput): VmProgramSpec {
     group_remap: cfg.groupRemap ?? "None",
     subset_patterns: subsetPatterns,
     partition_patterns: cfg.partitionPatterns ? [...cfg.partitionPatterns] : [],
-    behavior_rules: cfg.behaviorRules ? [...cfg.behaviorRules] : [],
     setup: cfg.setup,
     blocks: flatBlocks,
   };

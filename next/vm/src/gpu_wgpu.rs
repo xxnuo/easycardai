@@ -602,6 +602,7 @@ fn enc_sr_gpu(rule: &CompiledRule, sr: SeatRef) -> i32 {
                 (po[idx] as i32).clamp(0, n - 1)
             }
         }
+        SeatRef::FromGlobalVar(r) => 20 + (r as i32),
     }
 }
 
@@ -906,7 +907,9 @@ fn encode_gpu_cfg_ops(rule: &CompiledRule) -> [[i32; 4]; 128] {
                     ([7, sk, *reg as i32, e0], [s_enc, *min_val, *max_val, 0])
                 }
                 RandomMicroOp::RedealEpisode => ([7, 3, 0, e0], [0, 0, 0, 0]),
-                RandomMicroOp::PermutePartitions { .. } => ([7, 0, 0, e0], [0, 0, 0, 0]),
+                RandomMicroOp::PermutePartitions { .. } | RandomMicroOp::DrawBox { .. } => {
+                    ([7, 0, 0, e0], [0, 0, 0, 0])
+                }
             },
             BlockKind::PlayerSelect {
                 mode,

@@ -14,11 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::compiler::{CompiledRule, BLOCK_HALT};
 use crate::ir::{
-    AttachmentSpec, BlockKind, BoxAddr, BoxVisSpec, CardBehaviorKind, CountSource, GroupRemap,
-    GuardCond, InitialActorPolicy, ItemSelector, KeeperMicroOp, MarkerWildSpec, MatrixSettleSpec,
+    AttachmentSpec, BlockKind, BoxAddr, BoxVisSpec, CountSource, DistLimit, GroupRemap, GuardCond,
+    InitialActorPolicy, ItemSelector, KeeperMicroOp, MarkerWildSpec, MatrixSettleSpec,
     PartitionMode, PartitionPatternSpec, PlayerScheduleMode, RandomMicroOp, RankRemap, SeatRef,
-    SeatTarget, SelectorExtremum, SubsetPatternKind, VarOperand, WildSelector, YieldDomain,
-    YieldSchedule, MAX_REGS, MAX_TYPES,
+    SeatTarget, SelectorExtremum, SubsetPatternKind, TargetScope, VarOperand, WildSelector,
+    YieldDomain, YieldSchedule, MAX_REGS, MAX_TYPES,
 };
 use crate::machine_automaton::{resolve_box_addr, resolve_vis_mask};
 use crate::simd_ops::FastRng;
@@ -125,6 +125,8 @@ pub const TOK_SEAT_REF_FIXED: u16 = 717;
 pub const TOK_SEAT_REF_CURRENT: u16 = 718;
 pub const TOK_SEAT_REF_PIVOT: u16 = 719;
 pub const TOK_SEAT_REF_PRIOR: u16 = 720;
+pub const TOK_SEAT_REF_VAR: u16 = 721;
+pub const TOK_CARD_ATTRS: u16 = 722;
 
 pub const TOK_ACT_PASS: u16 = 736;
 pub const TOK_ACT_SELECT_OPTION: u16 = 737;
@@ -163,11 +165,8 @@ pub const TOK_REL_SEAT_BASE: u16 = 770;
 
 pub const TOK_SEAT_REG_ANCHOR: u16 = 784;
 pub const TOK_TARGET_SEAT_TAG: u16 = 785;
-pub const TOK_RESP_PROMPT_TAG: u16 = 786;
-pub const TOK_FLIP_CHECK_TAG: u16 = 787;
 pub const TOK_EFF_GROUP_REMAP: u16 = 788;
 pub const TOK_LOCKED_CARD_MASK: u16 = 789;
-pub const TOK_BEH_BASE: u16 = 792;
 pub const TOK_BOX_DECL: u16 = 804;
 pub const TOK_INIT_SEAT_VAR: u16 = 805;
 pub const TOK_GUARD_SEAT_VAR_GE: u16 = 806;
@@ -182,7 +181,6 @@ pub const TOK_BLK_PLAYER_YIELD: u16 = 814;
 pub const TOK_GUARD_CMP_VARS: u16 = 815;
 pub const TOK_GUARD_SITE_OCC: u16 = 816;
 pub const TOK_FRAME_DEPTH_TAG: u16 = 817;
-pub const TOK_SEC_BEHAVIORS: u16 = 818;
 
 /// `832 ..= 1023` (192 slots): Reserved future vocabulary expansion.
 pub const TOK_RESERVED_BASE: u16 = 832;
@@ -501,6 +499,12 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
         out.push(encode_signed_int(c.score as i32));
         out.push(encode_nonneg_int(c.count as u16));
         out.push(encode_nonneg_int(c.back_group as u16));
+        if c.attrs != [0, 0, 0, 0] {
+            out.push(TOK_CARD_ATTRS);
+            for a in c.attrs {
+                out.push(encode_signed_int(a as i32));
+            }
+        }
     }
 
     // Wildcard & RankRemap selectors
@@ -741,20 +745,6 @@ pub fn encode_static_prefix(rule: &CompiledRule, perm: &SymmetryPermuter) -> Vec
         }
     }
 
-    if !spec.behavior_rules.is_empty() {
-        out.push(TOK_SEC_BEHAVIORS);
-        let mut sorted_rules: Vec<(u16, CardBehaviorKind)> = spec
-            .behavior_rules
-            .iter()
-            .map(|r| (perm.card_tok(r.card_id), r.behavior))
-            .collect();
-        sorted_rules.sort_unstable_by_key(|&(ctok, _)| ctok);
-        out.push(encode_nonneg_int(sorted_rules.len() as u16));
-        for (ctok, beh) in sorted_rules {
-            out.push(ctok);
-            out.push(TOK_BEH_BASE + behavior_opcode_idx(beh));
-        }
-    }
 
     // 5. Citizen 5: `Block` Control-Flow Graph (7 pure RISC/VPU primitives, numeric PCs, zero string labels!)
     out.push(TOK_SEC_BLOCKS);
@@ -933,31 +923,44 @@ fn encode_yield_domain(domain: &YieldDomain, perm: &SymmetryPermuter, out: &mut 
             out.push(encode_nonneg_int(6));
             out.push(perm.group_tok(*dominant_group));
         }
-        YieldDomain::VpuTargetedActive {
-            dying_rescue_tag,
-            bounty_draw_on_group1_elim,
-            wipe_pivot_on_group0_elim,
-            unit_stake,
+        YieldDomain::BoxItemTarget {
+            from_box,
+            to_box,
+            vis,
+            allow_pass,
+            dynamic_attr_filter,
+            filters,
+            ..
         } => {
             out.push(encode_nonneg_int(7));
-            out.push(encode_nonneg_int(*dying_rescue_tag as u16));
-            out.push(encode_nonneg_int(*bounty_draw_on_group1_elim as u16));
-            out.push(encode_bool(*wipe_pivot_on_group0_elim));
-            out.push(encode_money_log_bucket(*unit_stake));
-        }
-        YieldDomain::VpuTargetedResponse {
-            turn_draw_count,
-            dying_rescue_tag,
-            bounty_draw_on_group1_elim,
-            wipe_pivot_on_group0_elim,
-            unit_stake,
-        } => {
-            out.push(encode_nonneg_int(8));
-            out.push(encode_nonneg_int(*turn_draw_count as u16));
-            out.push(encode_nonneg_int(*dying_rescue_tag as u16));
-            out.push(encode_nonneg_int(*bounty_draw_on_group1_elim as u16));
-            out.push(encode_bool(*wipe_pivot_on_group0_elim));
-            out.push(encode_money_log_bucket(*unit_stake));
+            encode_box_addr(*from_box, out);
+            encode_box_addr(*to_box, out);
+            encode_box_vis(*vis, out);
+            out.push(encode_bool(*allow_pass));
+            if let Some((col, opv)) = *dynamic_attr_filter {
+                out.push(encode_bool(true));
+                out.push(encode_nonneg_int(col as u16));
+                encode_var_operand(opv, out);
+            } else {
+                out.push(encode_bool(false));
+            }
+            out.push(encode_nonneg_int(filters.len() as u16));
+            for flt in filters {
+                out.push(encode_signed_int(flt.match_attr0 as i32));
+                out.push(encode_nonneg_int(match flt.target_scope {
+                    TargetScope::SelfSeat => 0,
+                    TargetScope::OtherActive => 1,
+                    TargetScope::OtherActiveNonEmpty => 2,
+                    TargetScope::OtherActiveWithPublicSite { .. } => 3,
+                    TargetScope::EmptyPublicSiteFromAttr1 { .. } => 4,
+                }));
+                out.push(encode_nonneg_int(match flt.dist_limit {
+                    DistLimit::Unbounded => 0,
+                    DistLimit::MaxConst(_) => 1,
+                    DistLimit::MaxActorSeatVar(_) => 2,
+                }));
+                out.push(encode_bool(flt.install_to_target_public_site_attr1));
+            }
         }
     }
 }
@@ -973,6 +976,10 @@ fn encode_seat_ref(sr: SeatRef, out: &mut Vec<u16>) {
         SeatRef::PriorOrderIndex(i) => {
             out.push(TOK_SEAT_REF_PRIOR);
             out.push(encode_signed_int(i as i32));
+        }
+        SeatRef::FromGlobalVar(r) => {
+            out.push(TOK_SEAT_REF_VAR);
+            out.push(encode_nonneg_int(r as u16));
         }
     }
 }
@@ -1084,9 +1091,32 @@ fn encode_var_operand(op: VarOperand, out: &mut Vec<u16>) {
         }
         VarOperand::NonPivotEmitSum => out.push(encode_nonneg_int(19)),
         VarOperand::TrickPlaysTaken => out.push(encode_nonneg_int(20)),
-        VarOperand::RespDepth => out.push(encode_nonneg_int(21)),
-        VarOperand::InterruptPendingCount => out.push(encode_nonneg_int(22)),
-        VarOperand::IsTerminalState => out.push(encode_nonneg_int(23)),
+        VarOperand::InterruptPendingCount => out.push(encode_nonneg_int(21)),
+        VarOperand::IsTerminalState => out.push(encode_nonneg_int(22)),
+        VarOperand::CardAttr { type_reg, col } => {
+            out.push(encode_nonneg_int(23));
+            out.push(encode_nonneg_int(type_reg as u16));
+            out.push(encode_nonneg_int(col as u16));
+        }
+        VarOperand::IsSeatActive(sr) => {
+            out.push(encode_nonneg_int(24));
+            encode_seat_ref(sr, out);
+        }
+        VarOperand::NextActiveSeat(sr) => {
+            out.push(encode_nonneg_int(25));
+            encode_seat_ref(sr, out);
+        }
+        VarOperand::ActiveSeatCount => out.push(encode_nonneg_int(26)),
+        VarOperand::ActiveGroupCount(g) => {
+            out.push(encode_nonneg_int(27));
+            out.push(encode_nonneg_int(g as u16));
+        }
+        VarOperand::BoxHasAttrCol { box_addr, col, val } => {
+            out.push(encode_nonneg_int(28));
+            encode_box_addr(box_addr, out);
+            out.push(encode_nonneg_int(col as u16));
+            out.push(encode_signed_int(val as i32));
+        }
     }
 }
 
@@ -1382,22 +1412,10 @@ fn encode_keeper_op(op: &KeeperMicroOp, perm: &SymmetryPermuter, out: &mut Vec<u
             out.push(encode_bool(*set_leader_to_pivot));
         }
         KeeperMicroOp::CompleteTrickRound => out.push(encode_nonneg_int(25)),
-        KeeperMicroOp::InitPersistentSlots => out.push(encode_nonneg_int(26)),
-        KeeperMicroOp::BeginTargetedTurn {
-            turn_draw_count,
-            dying_rescue_tag,
-            bounty_draw_on_group1_elim,
-            wipe_pivot_on_group0_elim,
-            unit_stake,
-        } => {
-            out.push(encode_nonneg_int(27));
-            out.push(encode_nonneg_int(*turn_draw_count as u16));
-            out.push(encode_nonneg_int(*dying_rescue_tag as u16));
-            out.push(encode_nonneg_int(*bounty_draw_on_group1_elim as u16));
-            out.push(encode_bool(*wipe_pivot_on_group0_elim));
-            out.push(encode_money_log_bucket(*unit_stake));
+        KeeperMicroOp::EliminateSeat { seat } => {
+            out.push(encode_nonneg_int(26));
+            encode_seat_ref(*seat, out);
         }
-        KeeperMicroOp::AdvanceTargetedOwner => out.push(encode_nonneg_int(28)),
     }
 }
 
@@ -1452,6 +1470,14 @@ fn encode_matrix_settle(rule: MatrixSettleSpec, out: &mut Vec<u16>) {
             out.push(encode_signed_int(score_step));
             out.push(encode_money_log_bucket(unit_stake));
         }
+        MatrixSettleSpec::WinningGroupZeroSum {
+            winning_group,
+            unit_stake,
+        } => {
+            out.push(encode_nonneg_int(8));
+            encode_var_operand(winning_group, out);
+            out.push(encode_money_log_bucket(unit_stake));
+        }
     }
 }
 
@@ -1490,29 +1516,32 @@ fn encode_random_op(op: &RandomMicroOp, out: &mut Vec<u16>) {
                 out.push(encode_nonneg_int(rg as u16));
             }
         }
+        RandomMicroOp::DrawBox {
+            from_box,
+            to_box,
+            recycle_from_box,
+            count,
+            vis,
+            ..
+        } => {
+            out.push(encode_nonneg_int(4));
+            encode_box_addr(*from_box, out);
+            encode_box_addr(*to_box, out);
+            if let Some(rb) = *recycle_from_box {
+                out.push(encode_bool(true));
+                encode_box_addr(rb, out);
+            } else {
+                out.push(encode_bool(false));
+            }
+            encode_var_operand(*count, out);
+            encode_box_vis(*vis, out);
+        }
     }
 }
 
 // ============================================================================
 // Part 2: FOSG-Projected History Step Event & Candidate Action Encoders
 // ============================================================================
-
-fn behavior_opcode_idx(beh: CardBehaviorKind) -> u16 {
-    match beh {
-        CardBehaviorKind::LimitedStrike { .. } => 0,
-        CardBehaviorKind::ResponseOnly { .. } => 1,
-        CardBehaviorKind::RestoreReg0 { .. } => 2,
-        CardBehaviorKind::InstallPersistentSlot { .. } => 3,
-        CardBehaviorKind::DrawCards { .. } => 4,
-        CardBehaviorKind::ExtractFromTarget { .. } => 5,
-        CardBehaviorKind::AlternatingContest { .. } => 6,
-        CardBehaviorKind::BroadcastPromptOthers { .. } => 7,
-        CardBehaviorKind::BroadcastRestoreAll { .. } => 8,
-        CardBehaviorKind::RevealAndDraftAll { .. } => 9,
-        CardBehaviorKind::DelegateSlot0Strike { .. } => 10,
-        CardBehaviorKind::AttachDelayedFlip { .. } => 11,
-    }
-}
 
 pub fn encode_history_step(
     ev: &TokenHistoryStep,
@@ -1681,19 +1710,7 @@ pub fn encode_decision_frame(
         }
     }
 
-    if st.resp_depth > 0 {
-        let rf = &st.resp_stack[(st.resp_depth - 1) as usize];
-        out.push(TOK_RESP_PROMPT_TAG);
-        out.push(encode_nonneg_int(rf.kind as u16));
-        out.push(encode_nonneg_int(rf.required_tag as u16));
-        out.push(encode_rel_seat(rf.source_seat, observer_seat, n_seats));
-        out.push(encode_rel_seat(rf.responder_seat, observer_seat, n_seats));
-        out.push(encode_rel_seat(rf.victim_seat, observer_seat, n_seats));
-    }
-    if st.last_flip_card >= 0 && (st.last_flip_card as usize) < rule.num_types {
-        out.push(TOK_FLIP_CHECK_TAG);
-        out.push(perm.card_tok(st.last_flip_card as u8));
-    }
+
     if st.frame_depth > 0 {
         out.push(TOK_FRAME_DEPTH_TAG);
         out.push(encode_nonneg_int(st.frame_depth as u16));
@@ -2144,7 +2161,8 @@ pub fn disassemble_token(tok: u16) -> String {
         TOK_BLK_DEF => "BLK".into(),
         TOK_BLK_GUARD_JUMP => "OP_GUARD_JMP".into(),
         TOK_BLK_HALT => "HALT".into(),
-        TOK_GUARD_PRIOR_LEN..=TOK_SEAT_REF_PRIOR => format!("CFG#{}", tok - 712),
+        TOK_GUARD_PRIOR_LEN..=TOK_SEAT_REF_VAR => format!("CFG#{}", tok - 712),
+        TOK_CARD_ATTRS => "CARD_ATTRS".into(),
         TOK_ACT_PASS => "ACT_PASS".into(),
         TOK_ACT_SELECT_OPTION => "ACT_OPT".into(),
         TOK_ACT_TRANSFER_CARDS => "ACT_XFER".into(),
@@ -2177,11 +2195,8 @@ pub fn disassemble_token(tok: u16) -> String {
         770..=779 => format!("S+{}", tok - 770),
         TOK_SEAT_REG_ANCHOR => "SEAT_REG".into(),
         TOK_TARGET_SEAT_TAG => "TGT_SEAT".into(),
-        TOK_RESP_PROMPT_TAG => "RESP_PROMPT".into(),
-        TOK_FLIP_CHECK_TAG => "FLIP_CHK".into(),
         TOK_EFF_GROUP_REMAP => "EFF_GRP".into(),
         TOK_LOCKED_CARD_MASK => "LOCK_MASK".into(),
-        792..=803 => format!("BEH#{}", tok - 792),
         TOK_BOX_DECL => "BOX_DECL".into(),
         TOK_INIT_SEAT_VAR => "INIT_SVAR".into(),
         TOK_GUARD_SEAT_VAR_GE => "GUARD_SVAR_GE".into(),
@@ -2196,7 +2211,6 @@ pub fn disassemble_token(tok: u16) -> String {
         TOK_GUARD_CMP_VARS => "GUARD_CMP".into(),
         TOK_GUARD_SITE_OCC => "GUARD_SITE_OCC".into(),
         TOK_FRAME_DEPTH_TAG => "FRAME_STACK".into(),
-        TOK_SEC_BEHAVIORS => "[SEC_BEH]".into(),
         _ => format!("RSV#{}", tok),
     }
 }

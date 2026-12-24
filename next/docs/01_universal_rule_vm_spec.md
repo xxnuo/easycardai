@@ -111,3 +111,12 @@ CardDef := (type_id: u16, attr_suit: i16, base_power: i16, seq_coords: [i8; 2], 
 | **掼蛋 / 升级 / 五人找朋友** | $N=4\text{ 或 }5$；`2×54` 牌池；暗扣底牌 `known_mask` 仅庄家置 1 | 固定 `2v2` 或身份牌触发 `Hidden -> Public` 暗盟友 | 进贡同步屏障 + 顺序跑牌或每墩赢家收分牌入 `ScorePile` 对比定约线 |
 | **立直 / 川麻血战 / 红中麻将** | $N=4$；暗区：3 个对手手牌 + 未摸牌山容器 | 各自独立；立直押入 `Pot`，点炮单赔 / 自摸众赔；All-Last 顺位 `Utility` | 换三张/定缺同步屏障 + 摸打与 `胡 > 杠/碰 > 吃` 抢牌窗口；血战胡牌置 `active=false` 继续 |
 | **无限注德州扑克（2~9 人桌）** | $N \in [2..9]$；暗区：$N-1$ 家底牌 + 剩余牌堆 | 各自独立；下注注入分段主/边池 `EscrowPot`，弃牌置 `active=false` | 4 轮下注与发公共牌；唯一 `active` 存活者或摊牌最大 5 张 `Pattern` 赢对应池 |
+
+
+## `v1.0.0` 指令集冻结总结（Frozen ISA Closure）
+
+`unigame-vm v1.0.0` 完成全栈去宏化与零游戏先验封板（非测试内核与 `stdlib/core.ts` 含文档注释 `KERNEL_LEAK_HITS == 0`）：
+- **7 种纯 RISC 基本块（`BlockKind`）**：`GuardJump`、`KeeperOp`、`RandomOp`、`PlayerSelect`、`CallSub`、`RetSub`、`PlayerYield`（`MAX_BLOCKS = 240`，8 层硬件 `FrameStack`，`SeatRef::FromGlobalVar` 寄存器间接座位寻址）。
+- **零复合宏块与零特化行为枚举**：彻底移除早期 10 种复合宏块及 `src/machine_targeted.rs`（`1,173` 行）、12 种 `CardBehaviorKind` 与 `ResponseFrame` 影子栈；卡牌扩展静态属性统一为 4 列整数 ROM 元组 `CardDef.attrs: [i16; 4]`，通过 `VarOperand::CardAttr` 与通用关系选择域 `YieldDomain::BoxItemTarget` 查询。
+- **仅保留 3 类纯数学集合求解 VPU**：子集偏序压制 `VpuSubsetCompare`、精确覆盖划分 `VpuPartitionTurn / VpuPartitionClaim`、同组跟牌约束过滤 `VpuGroupTrickPlay`。
+- **零拷贝 C-ABI 与 Python / PyTorch 批量张量桥接（`src/ffi.rs` + `python/unigame_vm.py`）**：编译产出 `libunigame_vm.so`（`cdylib`），`BatchEnv` 基于 `rayon` 多核并行直接向调用方连续内存写入 `|V| = 1024` 闭集 `uint16` 观测序列 `[B, max_seq_len]`、候选动作序列 `[B, max_actions, 16]`、合法掩码 `[B, max_actions]` 与零和终局收益 `[B, 10]`，支持 `torch.frombuffer` 零拷贝直读。

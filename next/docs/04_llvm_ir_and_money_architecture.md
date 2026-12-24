@@ -55,3 +55,9 @@
    - 以 12 种纯整数行为算子（限频距离打击、响应拦截、寄存器恢复、4 类持久装备槽重算 `reach_range / defense_mode / ±1 距离 / 无限频次`、抽牌、距离抽取/拆除、交替对抗、全场广播响应、翻牌轮抽、借槽委托打击、延时翻牌判定 `AttachDelayedFlip`）及 `Source` 耗尽自动洗回守恒机制，驱动 108 张原版两副扑克花色点数坐标无武将版《三国杀》（`games/sanguosha_poker_108.ts`，5 人主忠反内、主 5 血/其余 4 血）。
 5. **词表零膨胀兼容（`|V| = 1024` 闭集保持不变）**：
    - 新增原语、目标座位 `target_seat`、逐座位寄存器 `seat_regs`、活跃响应栈帧与翻牌判定事件仅占用预留区间 `784..=803`（20 个新槽位），最高已用词元 ID 为 `803 < 1024`。
+
+
+## `v1.0.0` 账本与编译管线冻结补充
+
+- **编译期图灵完备沙箱硬配额（`src/ts_frontend.rs`）**：Oxc 语法/语义/转换三阶段输出精确 `file:line:col` + 出错源码行回显；Boa 模块求值强制开启 `RuntimeLimits`（`loop_iteration_limit = 500,000`、`recursion_limit = 128`、`stack_size_limit = 4,096`、`backtrace_limit = 32`），毫秒级拦截任何死循环或无限递归脚本。
+- **多阵营零和矩阵结算扩展**：`MatrixSettleSpec::WinningGroupZeroSum` 支持任意动态获胜阵营 `winning_group: VarOperand` 对其余阵营执行守恒零和划账并自动分配公共底池 `pot`。

@@ -398,6 +398,10 @@ fn resolve_seat_ref(rule: &CompiledRule, st: &VmState, sr: SeatRef) -> u8 {
             };
             order[idx as usize].min(n - 1)
         }
+        SeatRef::FromGlobalVar(r) => {
+            let v = st.regs.get(r as usize).copied().unwrap_or(0);
+            v.rem_euclid(n as i32) as u8
+        }
     }
 }
 
@@ -503,7 +507,7 @@ fn enter_block(rule: &CompiledRule, st: &mut VmState, mut target_pc: u8) {
         if st.pending_mode == PendingMode::Terminal
             || target_pc == BLOCK_HALT
             || (target_pc as usize) >= rule.spec.blocks.len()
-            || hops > 512
+            || hops > 4096
         {
             st.pending_mode = PendingMode::Terminal;
             return;

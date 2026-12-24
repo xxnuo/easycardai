@@ -182,7 +182,7 @@ impl MoneyLedger {
         self.seat_mult[seat as usize] = self.seat_mult[seat as usize].saturating_mul(factor);
     }
 
-    /// Convenience single-edge transfer `payer -> payee` (e.g. instant Gang or Ron single-discarder).
+    /// Convenience single-edge bilateral transfer `payer -> payee`.
     pub fn transfer_single(
         &mut self,
         spec: &MoneyRuleSpec,
@@ -313,7 +313,7 @@ impl MoneyLedger {
         }
     }
 
-    /// Awards any accumulated `pot` (e.g. ante pot or Riichi sticks) equally among `winner_mask`.
+    /// Awards any accumulated shared `pot` equally among seats in `winner_mask`.
     pub fn award_pot(&mut self, winner_mask: u16) {
         if self.pot <= 0 || winner_mask == 0 {
             return;

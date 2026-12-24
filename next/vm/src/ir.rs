@@ -17,12 +17,13 @@ pub const MAX_ZONES: usize = 40;
 pub const MAX_SEATS: usize = 10;
 pub const MAX_MEM_SLOTS: usize = 8;
 pub const MAX_REGS: usize = 16;
-pub const MAX_BLOCKS: usize = 128;
+pub const MAX_BLOCKS: usize = 240;
 
 fn default_max_steps() -> u16 {
     600
 }
 
+#[allow(dead_code)]
 fn default_one_u8() -> u8 {
     1
 }
@@ -59,9 +60,6 @@ pub struct RuleSpec {
     /// Citizen 4b: Multiset exact-partition predicates.
     #[serde(default)]
     pub partition_patterns: Vec<PartitionPatternSpec>,
-    /// Citizen 4c: Optional declarative per-item interaction behavior ROM table.
-    #[serde(default)]
-    pub behavior_rules: Vec<CardBehaviorRule>,
     /// Citizen 2: Initial `Zone` distribution & visibility configuration.
     pub setup: SetupSpec,
     /// Citizen 5: Labeled Basic-Block Control-Flow Graph (`blocks[0]` is the entry block).
@@ -83,6 +81,9 @@ pub struct CardDef {
     /// Scalar point attribute attached to each copy of this card type.
     #[serde(default)]
     pub score: i16,
+    /// Optional 4-column user-defined static integer ROM tuple (`attrs[0..4]`).
+    #[serde(default)]
+    pub attrs: [i16; 4],
     /// Physical multiplicity in the closed universe `U`.
     pub count: u8,
     /// Physical card-back equivalence class (`0..15`).
@@ -329,6 +330,8 @@ pub enum SeatRef {
     PivotSeat,
     /// Indexes into `setup.prior_order`: `0` = first, `1` = second, `-1` = last, `-2` = second-last.
     PriorOrderIndex(i8),
+    /// Indirect seat register addressing (`regs[reg] mod num_seats`).
+    FromGlobalVar(u8),
 }
 
 /// Boolean predicate evaluated by `BlockKind::GuardJump`.
@@ -401,9 +404,18 @@ pub enum VarOperand {
     EmitCount(SeatRef),
     NonPivotEmitSum,
     TrickPlaysTaken,
-    RespDepth,
     InterruptPendingCount,
     IsTerminalState,
+    CardAttr { type_reg: u8, col: u8 },
+    IsSeatActive(SeatRef),
+    NextActiveSeat(SeatRef),
+    ActiveSeatCount,
+    ActiveGroupCount(u8),
+    BoxHasAttrCol {
+        box_addr: BoxAddr,
+        col: u8,
+        val: i16,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,80 +508,10 @@ pub enum MatrixSettleSpec {
         score_step: i32,
         unit_stake: i64,
     },
-}
-
-/// Pure declarative item behavior opcode in `RuleSpec::behavior_rules`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CardBehaviorKind {
-    LimitedStrike {
-        rate_limit: u8,
-        blocked_by_defense2_groups_mask: u16,
-        prompt_tag: u8,
-        delta_reg0: i16,
+    WinningGroupZeroSum {
+        winning_group: VarOperand,
+        unit_stake: i64,
     },
-    ResponseOnly {
-        response_tag: u8,
-    },
-    RestoreReg0 {
-        delta_reg0: i16,
-        rescue_tag: u8,
-    },
-    InstallPersistentSlot {
-        slot_id: u8,
-        reg_idx: u8,
-        reg_val: i16,
-        unlimited_rate: bool,
-    },
-    DrawCards {
-        count: u8,
-        counter_tag: u8,
-    },
-    ExtractFromTarget {
-        max_distance: u8,
-        take_to_actor: bool,
-        counter_tag: u8,
-    },
-    AlternatingContest {
-        prompt_tag: u8,
-        delta_reg0: i16,
-        counter_tag: u8,
-    },
-    BroadcastPromptOthers {
-        prompt_tag: u8,
-        delta_reg0: i16,
-        counter_tag: u8,
-    },
-    BroadcastRestoreAll {
-        delta_reg0: i16,
-        counter_tag: u8,
-    },
-    RevealAndDraftAll {
-        counter_tag: u8,
-    },
-    DelegateSlot0Strike {
-        prompt_tag: u8,
-        delta_reg0: i16,
-        counter_tag: u8,
-    },
-    AttachDelayedFlip {
-        slot_id: u8,
-        self_target: bool,
-        max_distance: u8,
-        trigger_groups_mask: u16,
-        trigger_min_rank: i16,
-        trigger_max_rank: i16,
-        skip_play_phase: bool,
-        trigger_delta_reg0: i16,
-        rotate_on_no_trigger: bool,
-        counter_tag: u8,
-    },
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CardBehaviorRule {
-    pub card_id: u8,
-    pub behavior: CardBehaviorKind,
 }
 
 /// Citizen 5 (`Block`): Labeled Basic-Block node in the pure 7-instruction RISC/VPU CFG.
@@ -860,19 +802,9 @@ pub enum KeeperMicroOp {
         set_leader_to_pivot: bool,
     },
     CompleteTrickRound,
-    InitPersistentSlots,
-    BeginTargetedTurn {
-        #[serde(default = "default_two_u8")]
-        turn_draw_count: u8,
-        #[serde(default = "default_one_u8")]
-        dying_rescue_tag: u8,
-        #[serde(default)]
-        bounty_draw_on_group1_elim: u8,
-        #[serde(default)]
-        wipe_pivot_on_group0_elim: bool,
-        unit_stake: i64,
+    EliminateSeat {
+        seat: SeatRef,
     },
-    AdvanceTargetedOwner,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -954,26 +886,71 @@ pub enum YieldDomain {
     VpuGroupTrickPlay {
         dominant_group: i16,
     },
-    VpuTargetedActive {
-        #[serde(default = "default_one_u8")]
-        dying_rescue_tag: u8,
+    BoxItemTarget {
+        from_box: BoxAddr,
+        to_box: BoxAddr,
         #[serde(default)]
-        bounty_draw_on_group1_elim: u8,
+        vis: BoxVisSpec,
         #[serde(default)]
-        wipe_pivot_on_group0_elim: bool,
-        unit_stake: i64,
+        allow_pass: bool,
+        #[serde(default)]
+        dynamic_attr_filter: Option<(u8, VarOperand)>,
+        #[serde(default)]
+        filters: Vec<ItemTargetFilter>,
+        out_card_var: VarDest,
+        #[serde(default)]
+        out_target_var: Option<VarDest>,
+        #[serde(default)]
+        out_subtarget_var: Option<VarDest>,
     },
-    VpuTargetedResponse {
-        #[serde(default = "default_two_u8")]
-        turn_draw_count: u8,
-        #[serde(default = "default_one_u8")]
-        dying_rescue_tag: u8,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetScope {
+    #[default]
+    SelfSeat,
+    OtherActive,
+    OtherActiveNonEmpty,
+    OtherActiveWithPublicSite {
+        site: u16,
+        occupied: bool,
         #[serde(default)]
-        bounty_draw_on_group1_elim: u8,
-        #[serde(default)]
-        wipe_pivot_on_group0_elim: bool,
-        unit_stake: i64,
+        require_subtarget_within_reg: Option<u8>,
     },
+    EmptyPublicSiteFromAttr1 {
+        #[serde(default)]
+        self_only: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DistLimit {
+    #[default]
+    Unbounded,
+    MaxConst(u8),
+    MaxActorSeatVar(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemTargetFilter {
+    pub match_attr0: i16,
+    #[serde(default)]
+    pub actor_reg_lt_reg: Option<(u8, u8)>,
+    #[serde(default)]
+    pub actor_reg_lt_const: Option<(u8, i32)>,
+    #[serde(default)]
+    pub bypass_nonzero_reg: Option<u8>,
+    #[serde(default)]
+    pub target_scope: TargetScope,
+    #[serde(default)]
+    pub dist_limit: DistLimit,
+    #[serde(default)]
+    pub dist_out_mod_reg: Option<u8>,
+    #[serde(default)]
+    pub dist_in_mod_reg: Option<u8>,
+    #[serde(default)]
+    pub install_to_target_public_site_attr1: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -996,6 +973,17 @@ pub enum RandomMicroOp {
         #[serde(default = "default_true")]
         pivot_public: bool,
     },
+    DrawBox {
+        from_box: BoxAddr,
+        to_box: BoxAddr,
+        #[serde(default)]
+        recycle_from_box: Option<BoxAddr>,
+        count: VarOperand,
+        #[serde(default)]
+        vis: BoxVisSpec,
+        #[serde(default)]
+        out_last_type_var: Option<VarDest>,
+    },
 }
 
 fn default_i32_one() -> i32 {
@@ -1006,9 +994,6 @@ fn default_i32_two() -> i32 {
 }
 fn default_i32_four() -> i32 {
     4
-}
-fn default_two_u8() -> u8 {
-    2
 }
 fn default_score_step() -> i32 {
     40

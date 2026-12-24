@@ -15,6 +15,72 @@ use crate::machine_automaton::{resolve_box_addr, resolve_seat_targets, resolve_v
 use crate::pattern::{generate_subset_actions, is_ready_for_partition, matches_any_partition};
 use crate::state::*;
 
+#[inline(always)]
+pub fn read_card_col(c: &CardDef, col: u8) -> i32 {
+    match col {
+        0..=3 => c.attrs[col as usize] as i32,
+        4 => c.group as i32,
+        5 => c.rank as i32,
+        6 => c.score as i32,
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+pub fn is_seat_active(st: &VmState, seat: u8) -> bool {
+    seat < st.num_seats && (st.eliminated_mask & (1u16 << seat)) == 0
+}
+
+#[inline]
+pub fn next_active_seat(st: &VmState, from: u8) -> u8 {
+    let n = st.num_seats as i8;
+    if n <= 0 {
+        return 0;
+    }
+    let dir = if st.step_dir < 0 { -1 } else { 1 };
+    let mut cur = from as i8;
+    for _ in 0..st.num_seats {
+        cur = (cur + dir).rem_euclid(n);
+        if is_seat_active(st, cur as u8) {
+            return cur as u8;
+        }
+    }
+    from
+}
+
+#[inline]
+pub fn active_ring_distance(
+    st: &VmState,
+    from: u8,
+    to: u8,
+    out_mod_reg: Option<u8>,
+    in_mod_reg: Option<u8>,
+) -> i32 {
+    if from == to {
+        return 0;
+    }
+    let mut cw = 0i32;
+    let mut cur = from;
+    for _ in 0..st.num_seats {
+        cur = (cur + 1) % st.num_seats;
+        if is_seat_active(st, cur) {
+            cw += 1;
+            if cur == to {
+                break;
+            }
+        }
+    }
+    let active_cnt = ((st.active_mask & !st.eliminated_mask).count_ones() as i32).max(1);
+    let base = cw.min(active_cnt - cw).max(1);
+    let o_mod = out_mod_reg
+        .and_then(|r| st.seat_regs.get(from as usize)?.get(r as usize).copied())
+        .unwrap_or(0);
+    let i_mod = in_mod_reg
+        .and_then(|r| st.seat_regs.get(to as usize)?.get(r as usize).copied())
+        .unwrap_or(0);
+    (base + o_mod + i_mod).max(1)
+}
+
 #[inline]
 pub fn eval_var_operand(
     rule: &CompiledRule,
@@ -84,9 +150,39 @@ pub fn eval_var_operand(
             .map(|s| st.emit_counts[s] as i32)
             .sum(),
         VarOperand::TrickPlaysTaken => st.trick_plays_taken as i32,
-        VarOperand::RespDepth => st.resp_depth as i32,
         VarOperand::InterruptPendingCount => st.interrupt_pending_mask.count_ones() as i32,
         VarOperand::IsTerminalState => i32::from(st.is_terminal()),
+        VarOperand::CardAttr { type_reg, col } => {
+            let tid = st.regs.get(type_reg as usize).copied().unwrap_or(-1);
+            if tid >= 0 && (tid as usize) < rule.num_types {
+                read_card_col(&rule.spec.cards[tid as usize], col)
+            } else {
+                -1
+            }
+        }
+        VarOperand::IsSeatActive(sr) => i32::from(is_seat_active(st, res_sr(sr))),
+        VarOperand::NextActiveSeat(sr) => next_active_seat(st, res_sr(sr)) as i32,
+        VarOperand::ActiveSeatCount => (st.active_mask & !st.eliminated_mask).count_ones() as i32,
+        VarOperand::ActiveGroupCount(grp) => (0..st.num_seats)
+            .filter(|&s| is_seat_active(st, s) && st.partition_group[s as usize] == grp)
+            .count() as i32,
+        VarOperand::BoxHasAttrCol {
+            box_addr,
+            col,
+            val,
+        } => {
+            let (z, _) = resolve_box_addr(rule, st, box_addr, actor_override);
+            let mut pm = st.zone_presence[z as usize];
+            let mut sum = 0i32;
+            while pm != 0 {
+                let tid = pm.trailing_zeros() as usize;
+                pm &= pm - 1;
+                if tid < rule.num_types && read_card_col(&rule.spec.cards[tid], col) == val as i32 {
+                    sum += st.zone_counts[z as usize][tid] as i32;
+                }
+            }
+            sum
+        }
     }
 }
 
@@ -106,7 +202,9 @@ pub fn write_var_dest(
                 if let Some(vis) = vis_opt {
                     st.reg_vis[r as usize] = resolve_vis_mask(st, vis, None, None);
                 }
-                refresh_dynamic_attrs(rule, st);
+                if (rule.dyn_attr_regs_mask & (1u16 << r)) != 0 {
+                    refresh_dynamic_attrs(rule, st);
+                }
             }
         }
         VarDest::SeatVar { target, reg } => {
@@ -167,8 +265,11 @@ pub fn is_box_site_occupied(rule: &CompiledRule, st: &VmState, addr: BoxAddr, si
     if site < 0 {
         return false;
     }
-    let su = site as u16;
     let (z, _) = resolve_box_addr(rule, st, addr, None);
+    if st.zone_totals[z as usize] == 0 {
+        return false;
+    }
+    let su = site as u16;
     st.instances[..(st.num_cards as usize)]
         .iter()
         .any(|inst| inst.zone_id == z && inst.site_id == su)
@@ -414,7 +515,7 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
         } => {
             let sv = eval_var_operand(rule, st, site, None);
             let (z, _) = resolve_box_addr(rule, st, box_addr, None);
-            let hit = if sv >= 0 {
+            let hit = if sv >= 0 && st.zone_totals[z as usize] > 0 {
                 let su = sv as u16;
                 st.instances[..(st.num_cards as usize)]
                     .iter()
@@ -688,28 +789,13 @@ pub fn exec_keeper_v08_op(rule: &CompiledRule, st: &mut VmState, op: &KeeperMicr
         KeeperMicroOp::CompleteTrickRound => {
             crate::machine_trick::complete_trick_round(st);
         }
-        KeeperMicroOp::InitPersistentSlots => {
-            crate::machine_targeted::init_persistent_slots(rule, st);
-        }
-        &KeeperMicroOp::BeginTargetedTurn {
-            turn_draw_count,
-            dying_rescue_tag,
-            bounty_draw_on_group1_elim,
-            wipe_pivot_on_group0_elim,
-            unit_stake,
-        } => {
-            crate::machine_targeted::begin_targeted_turn(
-                rule,
-                st,
-                turn_draw_count,
-                dying_rescue_tag,
-                bounty_draw_on_group1_elim,
-                wipe_pivot_on_group0_elim,
-                unit_stake,
-            );
-        }
-        KeeperMicroOp::AdvanceTargetedOwner => {
-            crate::machine_targeted::advance_targeted_owner(st);
+        &KeeperMicroOp::EliminateSeat { seat } => {
+            let s = resolve_seat_ref_public(rule, st, seat);
+            if s < st.num_seats {
+                st.eliminated_mask |= 1u16 << s;
+                st.finished_mask |= 1u16 << s;
+                st.partition_known_mask[s as usize] = st.public_mask_all();
+            }
         }
         _ => {}
     }
@@ -928,6 +1014,43 @@ fn exec_settle_matrix(rule: &CompiledRule, st: &mut VmState, spec_m: MatrixSettl
                 score_step,
                 unit_stake,
             );
+        }
+        MatrixSettleSpec::WinningGroupZeroSum {
+            winning_group,
+            unit_stake,
+        } => {
+            let wg = eval_var_operand(rule, st, winning_group, None).clamp(0, 255) as u8;
+            let pub_all = st.public_mask_all();
+            for s in 0..(st.num_seats as usize) {
+                st.partition_known_mask[s] = pub_all;
+            }
+            st.winning_group = wg as i8;
+            let stake = unit_stake.saturating_mul(st.money.global_mult as i64);
+            let mut owed = [[0i64; MAX_SEATS]; MAX_SEATS];
+            let mut winners = [0usize; MAX_SEATS];
+            let mut losers = [0usize; MAX_SEATS];
+            let (mut nw, mut nl) = (0usize, 0usize);
+            let mut winner_mask = 0u16;
+            for s in 0..(st.num_seats as usize) {
+                if st.partition_group[s] == wg {
+                    winners[nw] = s;
+                    nw += 1;
+                    winner_mask |= 1u16 << s;
+                } else {
+                    losers[nl] = s;
+                    nl += 1;
+                }
+            }
+            if nw > 0 && stake > 0 {
+                let each = (stake / (nw as i64)).max(1);
+                for &l in &losers[..nl] {
+                    for &w in &winners[..nw] {
+                        owed[l][w] = each;
+                    }
+                }
+            }
+            st.money.transfer_matrix(&rule.spec.money, &owed);
+            st.money.award_pot(winner_mask);
         }
     }
 }
@@ -1324,8 +1447,225 @@ pub fn legal_actions_player_yield(
         &YieldDomain::VpuGroupTrickPlay { dominant_group } => {
             crate::machine_trick::legal_actions_trick_follow(rule, st, dominant_group, out);
         }
-        YieldDomain::VpuTargetedActive { .. } | YieldDomain::VpuTargetedResponse { .. } => {
-            crate::machine_targeted::legal_actions_targeted_loop(rule, st, out);
+        YieldDomain::BoxItemTarget {
+            from_box,
+            allow_pass,
+            dynamic_attr_filter,
+            filters,
+            ..
+        } => {
+            if *allow_pass || is_intr {
+                out.push(VmAction::empty(ActionOp::Pass, actor));
+            }
+            let (src_z, _) = resolve_box_addr(rule, st, *from_box, Some(actor));
+            if let Some((col, op_var)) = *dynamic_attr_filter {
+                let want = eval_var_operand(rule, st, op_var, Some(actor));
+                let mut pm = st.zone_presence[src_z as usize];
+                while pm != 0 {
+                    let tid = pm.trailing_zeros() as usize;
+                    pm &= pm - 1;
+                    if tid >= rule.num_types {
+                        continue;
+                    }
+                    let cdef = &rule.spec.cards[tid];
+                    if want < 0 || read_card_col(cdef, col) == want {
+                        let aop = if want < 0 {
+                            ActionOp::TransferCards
+                        } else {
+                            ActionOp::EmitSubset
+                        };
+                        let mut a = VmAction::empty(aop, actor);
+                        a.target_seat = actor as i8;
+                        a.macro_bucket = if want < 0 { 6 } else { 9 };
+                        a.declared_key = cdef.rank;
+                        a.push_card(tid as u8, 1);
+                        out.push(a);
+                    }
+                }
+            } else {
+                let mut pm = st.zone_presence[src_z as usize];
+                while pm != 0 {
+                    let tid = pm.trailing_zeros() as usize;
+                    pm &= pm - 1;
+                    if tid >= rule.num_types {
+                        continue;
+                    }
+                    let cdef = &rule.spec.cards[tid];
+                    for (f_idx, flt) in filters.iter().enumerate() {
+                        if flt.match_attr0 >= 0 && cdef.attrs[0] != flt.match_attr0 {
+                            continue;
+                        }
+                        let bypassed = flt.bypass_nonzero_reg.is_some_and(|br| {
+                            (br as usize) < MAX_SEAT_REGS
+                                && st.seat_regs[actor as usize][br as usize] > 0
+                        });
+                        if !bypassed {
+                            if let Some((ra, rb)) = flt.actor_reg_lt_reg {
+                                if (ra as usize) < MAX_SEAT_REGS
+                                    && (rb as usize) < MAX_SEAT_REGS
+                                    && st.seat_regs[actor as usize][ra as usize]
+                                        >= st.seat_regs[actor as usize][rb as usize]
+                                {
+                                    continue;
+                                }
+                            }
+                            if let Some((ra, bound)) = flt.actor_reg_lt_const {
+                                if (ra as usize) < MAX_SEAT_REGS
+                                    && st.seat_regs[actor as usize][ra as usize] >= bound
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+                        let max_d: Option<i32> = match flt.dist_limit {
+                            DistLimit::Unbounded => None,
+                            DistLimit::MaxConst(k) => Some(k as i32),
+                            DistLimit::MaxActorSeatVar(r) => {
+                                let v = st
+                                    .seat_regs
+                                    .get(actor as usize)
+                                    .and_then(|row| row.get(r as usize).copied())
+                                    .unwrap_or(1);
+                                Some(v.max(1))
+                            }
+                        };
+                        let dist_ok = |t: u8| -> bool {
+                            max_d.is_none_or(|md| {
+                                active_ring_distance(
+                                    st,
+                                    actor,
+                                    t,
+                                    flt.dist_out_mod_reg,
+                                    flt.dist_in_mod_reg,
+                                ) <= md
+                            })
+                        };
+                        let mut push_act = |tgt: u8, sub_p: i16| {
+                            let aop = if flt.install_to_target_public_site_attr1 {
+                                ActionOp::ExposeTuple
+                            } else {
+                                ActionOp::EmitSubset
+                            };
+                            let mut a = VmAction::empty(aop, actor);
+                            a.target_seat = tgt as i8;
+                            a.param = if flt.install_to_target_public_site_attr1 {
+                                cdef.attrs[1]
+                            } else {
+                                sub_p
+                            };
+                            a.macro_bucket = ((f_idx as u8) & 15) + 1;
+                            a.declared_key = cdef.rank;
+                            a.push_card(tid as u8, 1);
+                            out.push(a);
+                        };
+                        match flt.target_scope {
+                            TargetScope::SelfSeat => push_act(actor, 0),
+                            TargetScope::OtherActive => {
+                                for t in 0..st.num_seats {
+                                    if t != actor && is_seat_active(st, t) && dist_ok(t) {
+                                        push_act(t, 0);
+                                    }
+                                }
+                            }
+                            TargetScope::OtherActiveNonEmpty => {
+                                for t in 0..st.num_seats {
+                                    if t != actor
+                                        && is_seat_active(st, t)
+                                        && dist_ok(t)
+                                        && (st.zone_totals[zone_seat_private(t) as usize] > 0
+                                            || st.zone_totals[zone_seat_public(t) as usize] > 0)
+                                    {
+                                        push_act(t, 0);
+                                    }
+                                }
+                            }
+                            TargetScope::OtherActiveWithPublicSite {
+                                site,
+                                occupied,
+                                require_subtarget_within_reg,
+                            } => {
+                                for t in 0..st.num_seats {
+                                    if t == actor || !is_seat_active(st, t) || !dist_ok(t) {
+                                        continue;
+                                    }
+                                    let occ = is_box_site_occupied(
+                                        rule,
+                                        st,
+                                        BoxAddr::SeatSlot {
+                                            slot: 1,
+                                            seat: SeatRef::Fixed(t),
+                                        },
+                                        site as i32,
+                                    );
+                                    if occ != occupied {
+                                        continue;
+                                    }
+                                    if let Some(rreg) = require_subtarget_within_reg {
+                                        let reach = st.seat_regs[t as usize]
+                                            .get(rreg as usize)
+                                            .copied()
+                                            .unwrap_or(1)
+                                            .max(1);
+                                        if let Some(v) = (0..st.num_seats).find(|&v| {
+                                            v != t
+                                                && is_seat_active(st, v)
+                                                && active_ring_distance(
+                                                    st,
+                                                    t,
+                                                    v,
+                                                    flt.dist_out_mod_reg,
+                                                    flt.dist_in_mod_reg,
+                                                ) <= reach
+                                        }) {
+                                            push_act(t, v as i16);
+                                        }
+                                    } else {
+                                        push_act(t, 0);
+                                    }
+                                }
+                            }
+                            TargetScope::EmptyPublicSiteFromAttr1 { self_only } => {
+                                let slot_site = cdef.attrs[1].max(0) as i32;
+                                if self_only {
+                                    let occ = is_box_site_occupied(
+                                        rule,
+                                        st,
+                                        BoxAddr::SeatSlot {
+                                            slot: 1,
+                                            seat: SeatRef::Fixed(actor),
+                                        },
+                                        slot_site,
+                                    );
+                                    if !occ {
+                                        push_act(actor, slot_site as i16);
+                                    }
+                                } else {
+                                    for t in 0..st.num_seats {
+                                        if t == actor || !is_seat_active(st, t) || !dist_ok(t) {
+                                            continue;
+                                        }
+                                        let occ = is_box_site_occupied(
+                                            rule,
+                                            st,
+                                            BoxAddr::SeatSlot {
+                                                slot: 1,
+                                                seat: SeatRef::Fixed(t),
+                                            },
+                                            slot_site,
+                                        );
+                                        if !occ {
+                                            push_act(t, slot_site as i16);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if out.is_empty() {
+                out.push(VmAction::empty(ActionOp::Pass, actor));
+            }
         }
     }
 }
@@ -1580,42 +1920,75 @@ fn apply_yield_domain(
                 ev_cards,
             );
         }
-        &YieldDomain::VpuTargetedActive {
-            dying_rescue_tag,
-            bounty_draw_on_group1_elim,
-            wipe_pivot_on_group0_elim,
-            unit_stake,
+        YieldDomain::BoxItemTarget {
+            from_box,
+            to_box,
+            vis,
+            out_card_var,
+            out_target_var,
+            out_subtarget_var,
+            ..
         } => {
-            crate::machine_targeted::step_targeted_loop(
-                rule,
-                st,
-                action,
-                0,
-                dying_rescue_tag,
-                bounty_draw_on_group1_elim,
-                wipe_pivot_on_group0_elim,
-                unit_stake,
-                ev_cards,
-            );
-        }
-        &YieldDomain::VpuTargetedResponse {
-            turn_draw_count,
-            dying_rescue_tag,
-            bounty_draw_on_group1_elim,
-            wipe_pivot_on_group0_elim,
-            unit_stake,
-        } => {
-            crate::machine_targeted::step_targeted_loop(
-                rule,
-                st,
-                action,
-                turn_draw_count,
-                dying_rescue_tag,
-                bounty_draw_on_group1_elim,
-                wipe_pivot_on_group0_elim,
-                unit_stake,
-                ev_cards,
-            );
+            if action.op == ActionOp::Pass || action.num_pairs == 0 {
+                write_var_dest(rule, st, *out_card_var, -1, None, Some(actor));
+                if let Some(tv) = *out_target_var {
+                    write_var_dest(rule, st, tv, -1, None, Some(actor));
+                }
+                if let Some(sv) = *out_subtarget_var {
+                    write_var_dest(rule, st, sv, -1, None, Some(actor));
+                }
+            } else {
+                let tid = action.pairs[0].0;
+                let tgt = if action.target_seat >= 0 {
+                    (action.target_seat as u8).min(st.num_seats.saturating_sub(1))
+                } else {
+                    actor
+                };
+                write_var_dest(rule, st, *out_card_var, tid as i32, None, Some(actor));
+                if let Some(tv) = *out_target_var {
+                    write_var_dest(rule, st, tv, tgt as i32, None, Some(actor));
+                }
+                if let Some(sv) = *out_subtarget_var {
+                    write_var_dest(rule, st, sv, action.param as i32, None, Some(actor));
+                }
+                st.emit_counts[actor as usize] = st.emit_counts[actor as usize].saturating_add(1);
+                if (st.reveal_emit_mask & (1u128 << tid)) != 0 {
+                    st.partition_known_mask[actor as usize] = pub_all;
+                }
+                if let Some(ev) = ev_cards.as_deref_mut() {
+                    ev.push((tid, 1));
+                }
+                let (src_z, src_o) = resolve_box_addr(rule, st, *from_box, Some(actor));
+                let (dst_z, dst_o) = resolve_box_addr(rule, st, *to_box, Some(actor));
+                let kmask = resolve_vis_mask(st, *vis, src_o, dst_o);
+                if action.op == ActionOp::ExposeTuple {
+                    let slot_site = rule.spec.cards[tid as usize].attrs[1].max(0) as u16;
+                    let pub_z = zone_seat_public(tgt);
+                    for idx in 0..(st.num_cards as usize) {
+                        if st.instances[idx].zone_id == pub_z && st.instances[idx].site_id == slot_site
+                        {
+                            move_inst_direct_public(st, idx, dst_z, pub_all);
+                            st.instances[idx].site_id = 0;
+                        }
+                    }
+                    for idx in 0..(st.num_cards as usize) {
+                        if st.instances[idx].zone_id == src_z && st.instances[idx].type_id == tid {
+                            move_inst_direct_public(st, idx, pub_z, pub_all);
+                            st.instances[idx].site_id = slot_site;
+                            break;
+                        }
+                    }
+                } else {
+                    let dst_site = compute_dst_site_id(st, dst_z, SiteSel::Any);
+                    for idx in 0..(st.num_cards as usize) {
+                        if st.instances[idx].zone_id == src_z && st.instances[idx].type_id == tid {
+                            move_inst_direct_public(st, idx, dst_z, kmask);
+                            st.instances[idx].site_id = dst_site;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 }

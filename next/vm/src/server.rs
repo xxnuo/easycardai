@@ -32,6 +32,9 @@ const DEBUGGER_HTML: &str = include_str!("../ui/debugger.html");
 pub struct FormattedActionItem {
     pub index: usize,
     pub actor: u8,
+    pub target_seat: i8,
+    pub param: i16,
+    pub total_cards: u8,
     pub kind: ActionOp,
     pub tier: u8,
     pub macro_bucket: u8,
@@ -58,6 +61,10 @@ pub struct InspectorSnapshot {
 pub struct PresetEntry {
     pub key: String,
     pub title: String,
+    pub num_seats: u8,
+    pub num_blocks: usize,
+    pub total_cards: u16,
+    pub gpu_compatible: bool,
     pub spec_json: String,
 }
 
@@ -174,6 +181,9 @@ impl DebuggerSession {
             .map(|(idx, a)| FormattedActionItem {
                 index: idx,
                 actor: a.actor,
+                target_seat: a.target_seat,
+                param: a.param,
+                total_cards: a.total_cards,
                 kind: a.op,
                 tier: a.declared_tier,
                 macro_bucket: a.macro_bucket,
@@ -303,7 +313,18 @@ pub fn format_action_human(rule: &CompiledRule, a: &VmAction) -> String {
                 format!("SelectOption(val={}){}", a.param, tgt_suffix)
             }
         }
-        ActionOp::TransferCards => format!("TransferCards [{}]{}", cards, tgt_suffix),
+        ActionOp::TransferCards => {
+            let site_tag = if a.param > 0 || a.declared_key > 0 {
+                format!(" (site/param={})", a.param)
+            } else {
+                String::new()
+            };
+            if cards.is_empty() {
+                format!("TransferSite(site={}){}", a.param, tgt_suffix)
+            } else {
+                format!("TransferCards [{}]{}{}", cards, site_tag, tgt_suffix)
+            }
+        }
         ActionOp::EmitSubset => {
             if a.declared_tier > 0 {
                 format!(
@@ -344,8 +365,8 @@ pub fn run_debugger_server(host: &str, port: u16) -> Result<(), String> {
     let session = Mutex::new(DebuggerSession::new(default_rule, 42, None));
 
     println!("================================================================");
-    println!("  UniGame-VM v0.7 Pure 5-Primitive Visual Debugger listening:");
-    println!("  Address -> {}", addr);
+    println!("  UniGame-VM v1.0.0 Pure 7-Block RISC + 3-VPU Visual Debugger:");
+    println!("  Address -> http://{}", addr);
     println!(
         "  CPU: {}T ({}) | Hardware GPUs: {} | External TS Games: {}",
         scheduler.cpu_threads,
@@ -431,6 +452,10 @@ fn handle_http_connection(
                 .map(|(k, ts_src, compiled)| PresetEntry {
                     key: k.clone(),
                     title: compiled.spec.title.clone(),
+                    num_seats: compiled.spec.num_seats,
+                    num_blocks: compiled.spec.blocks.len(),
+                    total_cards: compiled.total_cards,
+                    gpu_compatible: compiled.gpu_compatible,
                     spec_json: ts_src.clone(),
                 })
                 .collect();
@@ -444,10 +469,20 @@ fn handle_http_connection(
         }
 
         ("POST", "/api/init") => {
-            let req: InitReq =
-                serde_json::from_slice(body_bytes).map_err(|e| format!("Bad JSON: {}", e))?;
+            let req: InitReq = match serde_json::from_slice(body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = format!("Bad JSON: {}", e);
+                    return write_http_response(stream, 400, "text/plain; charset=utf-8", msg.as_bytes());
+                }
+            };
             let compiled = if let Some(custom) = req.custom_spec_json {
-                compile_rule_source(&custom, "live_editor.ts")?
+                match compile_rule_source(&custom, "live_editor.ts") {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return write_http_response(stream, 400, "text/plain; charset=utf-8", e.as_bytes());
+                    }
+                }
             } else {
                 let key = req.preset_key.as_deref().unwrap_or("");
                 external_games

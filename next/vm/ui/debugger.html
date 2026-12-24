@@ -1,378 +1,881 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>UniGame-VM v0.7 可视化调试与异构基准查看器</title>
+<title>UniGame-VM v1.0.0 · 可视化调试器与异构基准工作台</title>
+<script>
+(function() {
+  try {
+    const saved = localStorage.getItem('unigame_theme_pref') || 'system';
+    const sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const resolved = saved === 'system' ? (sysDark ? 'dark' : 'light') : saved;
+    document.documentElement.setAttribute('data-theme', resolved);
+    document.documentElement.dataset.themePref = saved;
+  } catch (_) {}
+})();
+</script>
 <style>
-  :root {
-    --bg: #0d1117;
-    --panel: #161b22;
-    --panel-alt: #1c2330;
-    --border: #2f3746;
-    --text: #e6edf3;
-    --muted: #8b949e;
-    --accent: #3fb950;
-    --blue: #58a6ff;
-    --amber: #d29922;
-    --red: #f85149;
+  :root, [data-theme="light"] {
+    color-scheme: light;
+    --bg: #f4f6fa;
+    --bg-subtle: #eef1f7;
+    --surface: #ffffff;
+    --surface-2: #f8fafc;
+    --surface-3: #f1f5f9;
+    --header-bg: rgba(255, 255, 255, 0.86);
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --text: #0f172a;
+    --text-2: #334155;
+    --muted: #64748b;
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 1px rgba(15, 23, 42, 0.02);
+    --shadow-md: 0 6px 18px -4px rgba(15, 23, 42, 0.08), 0 2px 6px -1px rgba(15, 23, 42, 0.04);
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+    --primary-soft: rgba(37, 99, 235, 0.10);
+    --primary-text: #1d4ed8;
+    --success: #16a34a;
+    --success-hover: #15803d;
+    --success-soft: rgba(22, 163, 74, 0.11);
+    --success-text: #15803d;
+    --amber: #d97706;
+    --amber-soft: rgba(217, 119, 6, 0.12);
+    --amber-text: #b45309;
+    --danger: #dc2626;
+    --danger-soft: rgba(220, 38, 38, 0.11);
+    --danger-text: #b91c1c;
+    --purple: #7c3aed;
+    --purple-soft: rgba(124, 58, 237, 0.11);
+    --purple-text: #6d28d9;
+    --cyan: #0891b2;
+    --cyan-soft: rgba(8, 145, 178, 0.11);
+    --cyan-text: #0e7490;
+    --code-bg: #f8fafc;
+    --card-face: #ffffff;
+    --card-border: #cbd5e1;
+    --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.07);
+    --card-hidden-bg: repeating-linear-gradient(135deg, #e2e8f0 0px, #e2e8f0 4px, #f1f5f9 4px, #f1f5f9 8px);
+    --card-hidden-text: #475569;
+    --board-bg: #f1f5f9;
+    --board-cell: #ffffff;
+    --board-edge: #94a3b8;
+    --scrollbar: #cbd5e1;
   }
+
+  [data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0b0f17;
+    --bg-subtle: #0f1522;
+    --surface: #131a26;
+    --surface-2: #182130;
+    --surface-3: #1f2a3d;
+    --header-bg: rgba(19, 26, 38, 0.84);
+    --border: #253146;
+    --border-strong: #33435e;
+    --text: #e6edf7;
+    --text-2: #c2cde0;
+    --muted: #8494ad;
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --shadow-md: 0 10px 26px -6px rgba(0, 0, 0, 0.45);
+    --primary: #3b82f6;
+    --primary-hover: #2563eb;
+    --primary-soft: rgba(59, 130, 246, 0.16);
+    --primary-text: #60a5fa;
+    --success: #22c55e;
+    --success-hover: #16a34a;
+    --success-soft: rgba(34, 197, 94, 0.15);
+    --success-text: #4ade80;
+    --amber: #f59e0b;
+    --amber-soft: rgba(245, 158, 11, 0.16);
+    --amber-text: #fbbf24;
+    --danger: #ef4444;
+    --danger-soft: rgba(239, 68, 68, 0.16);
+    --danger-text: #f87171;
+    --purple: #a855f7;
+    --purple-soft: rgba(168, 85, 247, 0.17);
+    --purple-text: #c084fc;
+    --cyan: #06b6d4;
+    --cyan-soft: rgba(6, 182, 212, 0.16);
+    --cyan-text: #22d3ee;
+    --code-bg: #0d121c;
+    --card-face: #f8fafc;
+    --card-border: #94a3b8;
+    --card-shadow: 0 2px 4px rgba(0, 0, 0, 0.35);
+    --card-hidden-bg: repeating-linear-gradient(135deg, #1d2738 0px, #1d2738 4px, #243045 4px, #243045 8px);
+    --card-hidden-text: #94a3b8;
+    --board-bg: #0e1420;
+    --board-cell: #182234;
+    --board-edge: #475569;
+    --scrollbar: #2e3c54;
+  }
+
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 999px; }
+
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans CJK SC", monospace;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
     background: var(--bg);
     color: var(--text);
     font-size: 13px;
-    line-height: 1.45;
+    line-height: 1.48;
+    -webkit-font-smoothing: antialiased;
+    transition: background-color 0.18s ease, color 0.18s ease;
   }
-  header {
+  .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+
+  /* Top Sticky Glass Header */
+  header.topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    background: var(--header-bg);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 18px;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 10px 16px;
-    background: var(--panel);
-    border-bottom: 1px solid var(--border);
   }
-  .brand {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    font-weight: 700;
-    font-size: 15px;
+  .brand-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .brand-logo {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-weight: 700; font-size: 14.5px; letter-spacing: -0.01em;
   }
+  .logo-dot {
+    width: 10px; height: 10px; border-radius: 3px;
+    background: linear-gradient(135deg, var(--primary), var(--success));
+    box-shadow: 0 0 0 3px var(--primary-soft);
+  }
+  .toolbar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+  .ctrl-group {
+    display: inline-flex; align-items: center; gap: 5px;
+    background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 8px; padding: 3px 7px;
+  }
+  .ctrl-label { font-size: 11.5px; color: var(--muted); font-weight: 500; white-space: nowrap; }
+
+  /* Badges & Pills */
   .badge {
-    display: inline-block;
-    padding: 2px 7px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    background: #212836;
-    border: 1px solid var(--border);
-    color: var(--muted);
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; line-height: 1.4;
+    background: var(--surface-3); border: 1px solid var(--border); color: var(--text-2);
+    white-space: nowrap;
   }
-  .badge.ok { background: rgba(63,185,80,0.15); border-color: var(--accent); color: #56d364; }
-  .badge.warn { background: rgba(210,153,34,0.15); border-color: var(--amber); color: #e3b341; }
-  .badge.pub { background: rgba(88,166,255,0.18); border-color: var(--blue); color: #79c0ff; }
-  .controls {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 7px;
-  }
-  select, input, button, textarea {
-    background: #0d1117;
+  .badge.ok { background: var(--success-soft); border-color: transparent; color: var(--success-text); }
+  .badge.warn { background: var(--amber-soft); border-color: transparent; color: var(--amber-text); }
+  .badge.danger { background: var(--danger-soft); border-color: transparent; color: var(--danger-text); }
+  .badge.pub { background: var(--primary-soft); border-color: transparent; color: var(--primary-text); }
+  .badge.purple { background: var(--purple-soft); border-color: transparent; color: var(--purple-text); }
+  .badge.cyan { background: var(--cyan-soft); border-color: transparent; color: var(--cyan-text); }
+
+  /* Controls & Buttons */
+  select, input, textarea {
+    background: var(--surface);
     color: var(--text);
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: 7px;
     padding: 5px 9px;
     font-size: 12px;
     font-family: inherit;
+    outline: none;
+    transition: border-color 0.14s, box-shadow 0.14s;
+  }
+  select:focus, input:focus, textarea:focus {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px var(--primary-soft);
+  }
+  .ctrl-group select, .ctrl-group input {
+    border: none; background: transparent; padding: 3px 4px; box-shadow: none !important;
   }
   button {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
     cursor: pointer;
-    background: #21262d;
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 12px;
     font-weight: 600;
-    transition: background 0.12s, border-color 0.12s;
+    font-family: inherit;
+    box-shadow: var(--shadow-sm);
+    transition: all 0.14s ease;
+    white-space: nowrap;
   }
-  button:hover { background: #30363d; border-color: #8b949e; }
-  button.primary { background: #238636; border-color: #2ea043; color: #fff; }
-  button.primary:hover { background: #2ea043; }
-  button.blue { background: #1f6feb; border-color: #388bfd; color: #fff; }
-  button.blue:hover { background: #388bfd; }
+  button:hover:not(:disabled) { background: var(--surface-3); border-color: var(--border-strong); }
+  button:active:not(:disabled) { transform: translateY(0.5px); }
+  button:disabled { opacity: 0.52; cursor: not-allowed; }
+  button.btn-primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+  button.btn-primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+  button.btn-success { background: var(--success); border-color: var(--success); color: #fff; }
+  button.btn-success:hover:not(:disabled) { background: var(--success-hover); border-color: var(--success-hover); }
+  button.btn-ghost { background: transparent; border-color: transparent; box-shadow: none; color: var(--text-2); }
+  button.btn-ghost:hover:not(:disabled) { background: var(--surface-3); }
+  button.active-toggle { background: var(--primary-soft); border-color: var(--primary); color: var(--primary-text); }
+
+  /* Segmented Theme & Tab Switcher */
+  .segmented {
+    display: inline-flex; align-items: center; gap: 2px;
+    background: var(--surface-3); border: 1px solid var(--border);
+    border-radius: 8px; padding: 2px;
+  }
+  .segmented button {
+    border: none; background: transparent; box-shadow: none;
+    padding: 4px 9px; border-radius: 6px; font-size: 11.5px; color: var(--muted);
+  }
+  .segmented button:hover { color: var(--text); background: transparent; }
+  .segmented button.active {
+    background: var(--surface); color: var(--text);
+    box-shadow: var(--shadow-sm);
+  }
+  /* Workspace Grid */
   .layout {
     display: grid;
-    grid-template-columns: 1fr 380px;
-    gap: 12px;
-    padding: 12px 16px;
-    max-width: 1740px;
+    grid-template-columns: minmax(0, 1fr) 410px;
+    gap: 14px;
+    padding: 14px 18px 28px;
+    max-width: 1860px;
     margin: 0 auto;
+    align-items: start;
   }
-  @media (max-width: 1120px) {
+  @media (max-width: 1200px) {
     .layout { grid-template-columns: 1fr; }
+    aside.sidebar { position: static !important; }
   }
-  .card-box {
-    background: var(--panel);
+  aside.sidebar {
+    position: sticky;
+    top: 66px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  main.main-col {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* Modern Surface Card */
+  .panel {
+    background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 11px 13px;
-    margin-bottom: 12px;
+    border-radius: 12px;
+    padding: 13px 15px;
+    box-shadow: var(--shadow-sm);
   }
-  .box-title {
+  .panel-hdr {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
-    font-weight: 700;
-    font-size: 13px;
-    margin-bottom: 8px;
-    color: #c9d1d9;
+    gap: 8px;
+    margin-bottom: 10px;
   }
+  .panel-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 700;
+    font-size: 13.5px;
+    color: var(--text);
+  }
+  .sub-label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--muted);
+    margin-bottom: 5px;
+  }
+
+  /* Telemetry & Registers */
   .meta-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
     gap: 8px;
   }
-  .kv {
-    background: var(--panel-alt);
+  .kv-card {
+    background: var(--surface-2);
     border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 6px 9px;
+    border-radius: 9px;
+    padding: 7px 10px;
   }
-  .kv .k { font-size: 11px; color: var(--muted); }
-  .kv .v { font-size: 13px; font-weight: 700; margin-top: 2px; }
+  .kv-card .k { font-size: 11px; color: var(--muted); font-weight: 500; }
+  .kv-card .v { font-size: 13px; font-weight: 700; margin-top: 2px; color: var(--text); word-break: break-word; }
+
+  .reg-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(74px, 1fr));
+    gap: 5px;
+    margin-top: 6px;
+  }
+  .reg-cell {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 3px 7px; border-radius: 6px;
+    background: var(--surface-2); border: 1px solid var(--border);
+    font-size: 11.5px;
+  }
+  .reg-cell.nonzero { border-color: var(--primary); background: var(--primary-soft); }
+  .reg-cell.dyn-trigger { box-shadow: inset 2px 0 0 var(--amber); }
+  .reg-cell .rk { color: var(--muted); font-size: 10.5px; }
+  .reg-cell .rv { font-weight: 700; }
+
+  .frame-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    margin-top: 9px; padding: 7px 10px; border-radius: 8px;
+    background: var(--surface-2); border: 1px solid var(--border);
+    font-size: 12px;
+  }
+
+  /* Seats Grid */
   .seat-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
     gap: 10px;
   }
-  .seat-panel {
-    background: var(--panel-alt);
+  .seat-card {
+    background: var(--surface-2);
     border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px;
+    border-radius: 10px;
+    padding: 11px 12px;
+    transition: border-color 0.16s, box-shadow 0.16s;
   }
-  .seat-panel.active-turn {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 1px rgba(63, 185, 80, 0.35);
+  .seat-card.active-turn {
+    border-color: var(--success);
+    box-shadow: 0 0 0 3px var(--success-soft);
   }
-  .cards-wrap {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
-    margin-top: 7px;
+  .seat-card.is-eliminated { opacity: 0.62; }
+  .seat-top {
+    display: flex; justify-content: space-between; align-items: center;
+    flex-wrap: wrap; gap: 6px; margin-bottom: 7px;
   }
+  .seat-regs-row {
+    display: flex; flex-wrap: wrap; gap: 4px; margin: 5px 0 7px;
+  }
+  .sreg-chip {
+    font-size: 10.5px; padding: 1px 6px; border-radius: 5px;
+    background: var(--surface); border: 1px solid var(--border); color: var(--text-2);
+  }
+  .sreg-chip.nz { border-color: var(--cyan); color: var(--cyan-text); background: var(--cyan-soft); font-weight: 600; }
+
+  /* Cards, Tiles, Tactical Pieces & Indexed Racks */
+  .cards-wrap { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
   .playing-card {
-    display: inline-flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    min-width: 38px;
-    padding: 4px 6px;
-    border-radius: 5px;
-    background: #f0f4f8;
-    color: #111827;
-    font-weight: 700;
-    font-size: 12px;
-    border: 1px solid #94a3b8;
+    display: inline-flex; flex-direction: column; align-items: center; justify-content: center;
+    min-width: 40px; min-height: 44px; padding: 4px 7px;
+    border-radius: 7px;
+    background: var(--card-face);
+    color: #0f172a;
+    font-weight: 700; font-size: 12.5px;
+    border: 1px solid var(--card-border);
+    box-shadow: var(--card-shadow);
     user-select: none;
+    position: relative;
+    transition: transform 0.1s ease;
   }
-  .playing-card.suit-red { color: #dc2626; }
+  .playing-card:hover { transform: translateY(-1.5px); }
+  .playing-card.suit-red { color: #dc2626; border-color: #fca5a5; background: #fffafa; }
   .playing-card.suit-black { color: #0f172a; }
-  .playing-card.suit-tile-wan { background: #fff7ed; color: #b91c1c; border-color: #fdba74; }
+  .playing-card.suit-tile-wan { background: #fff7ed; color: #c2410c; border-color: #fdba74; }
   .playing-card.suit-tile-tong { background: #eff6ff; color: #1d4ed8; border-color: #93c5fd; }
   .playing-card.suit-tile-tiao { background: #f0fdf4; color: #15803d; border-color: #86efac; }
   .playing-card.suit-honour { background: #faf5ff; color: #6d28d9; border-color: #d8b4fe; }
   .playing-card.hidden-card {
-    background: #232c3d;
-    color: #94a3b8;
-    border: 1px dashed #475569;
+    background: var(--card-hidden-bg);
+    color: var(--card-hidden-text);
+    border: 1px dashed var(--border-strong);
+    box-shadow: none;
   }
   .playing-card.is-wild {
-    outline: 2px solid #f85149;
+    outline: 2px solid var(--danger);
     background: #fff1f2;
   }
   .playing-card.is-pub-hand {
-    box-shadow: 0 0 0 2px #388bfd;
+    box-shadow: 0 0 0 2px var(--primary);
   }
   .card-sub {
-    font-size: 9px;
-    font-weight: 600;
-    opacity: 0.78;
-    margin-top: 1px;
+    font-size: 9.5px; font-weight: 600; opacity: 0.82; margin-top: 1px;
   }
-  .actions-list {
-    max-height: 360px;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
+
+  .rack-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(74px, 1fr));
     gap: 5px;
+    margin-top: 6px;
+  }
+  .rack-slot {
+    border: 1px dashed var(--border-strong);
+    background: var(--surface);
+    border-radius: 7px;
+    padding: 4px 5px;
+    min-height: 48px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+  }
+  .rack-slot .slot-idx { font-size: 9.5px; color: var(--muted); margin-bottom: 2px; }
+
+  /* 2D Spatial Graph & Grid Board */
+  .spatial-board-wrap {
+    position: relative;
+    background: var(--board-bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    margin-bottom: 10px;
+    display: inline-block;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  .spatial-stage { position: relative; margin: 0 auto; }
+  .spatial-svg {
+    position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;
+  }
+  .spatial-grid {
+    position: relative; z-index: 2; display: grid; gap: 14px;
+  }
+  .spatial-cell {
+    width: 68px; height: 68px;
+    border-radius: 9px;
+    background: var(--board-cell);
+    border: 1.5px solid var(--border-strong);
+    box-shadow: var(--shadow-sm);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    position: relative; padding: 3px;
+  }
+  .spatial-cell.occupied { border-color: var(--primary); }
+  .spatial-cell .site-tag {
+    position: absolute; top: 3px; left: 5px;
+    font-size: 9.5px; color: var(--muted); font-weight: 600;
+  }
+
+  /* Actions, Code Studio, Logs & Tables */
+  .actions-list {
+    max-height: 365px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 5px;
+    margin-top: 8px;
   }
   .action-btn {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    text-align: left;
-    padding: 6px 9px;
-    background: var(--panel-alt);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-  }
-  .action-btn:hover {
-    border-color: var(--blue);
-    background: #232c3b;
-  }
-  .log-list {
-    max-height: 210px;
-    overflow-y: auto;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11.5px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .log-item {
-    padding: 4px 6px;
-    border-radius: 4px;
-    background: #11161f;
-    border-left: 3px solid var(--blue);
-  }
-  .bench-bar-row {
-    margin-top: 8px;
-    padding: 7px 9px;
-    background: var(--panel-alt);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-  }
-  .bench-bar-row.winner {
-    border-color: var(--accent);
-  }
-  .bar-track {
     width: 100%;
-    height: 8px;
-    background: #0d1117;
-    border-radius: 4px;
-    margin-top: 5px;
-    overflow: hidden;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    text-align: left; padding: 7px 10px;
+    background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 8px; font-weight: 500;
+  }
+  .action-btn:hover { border-color: var(--primary); background: var(--primary-soft); }
+
+  .code-box {
+    font-size: 11.5px; padding: 8px 10px; border-radius: 8px;
+    background: var(--code-bg); border: 1px solid var(--border);
+    overflow-y: auto; line-height: 1.55;
+  }
+  #studioDrawer { display: none; }
+  #ruleTsArea {
+    width: 100%; height: 270px; resize: vertical;
+    background: var(--code-bg); font-size: 12px; line-height: 1.5; padding: 10px;
+  }
+  .file-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+  .err-banner {
+    display: none; margin-bottom: 8px; padding: 8px 11px; border-radius: 8px;
+    background: var(--danger-soft); border: 1px solid var(--danger);
+    color: var(--danger-text); font-size: 12px; white-space: pre-wrap;
+  }
+
+  .data-table-wrap { max-height: 330px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+  table.clean-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.clean-table th {
+    position: sticky; top: 0; z-index: 2;
+    background: var(--surface-3); color: var(--muted);
+    text-align: left; font-weight: 600; font-size: 11px;
+    padding: 6px 9px; border-bottom: 1px solid var(--border);
+  }
+  table.clean-table td { padding: 6px 9px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  table.clean-table tr.pc-active { background: var(--success-soft); }
+  table.clean-table tr.pc-return { background: var(--amber-soft); }
+
+  .bench-row {
+    margin-top: 8px; padding: 9px 11px;
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px;
+  }
+  .bench-row.winner { border-color: var(--success); box-shadow: 0 0 0 2px var(--success-soft); }
+  .bar-track {
+    width: 100%; height: 8px; background: var(--surface-3);
+    border-radius: 999px; margin-top: 6px; overflow: hidden;
   }
   .bar-fill {
-    height: 100%;
-    background: linear-gradient(90deg, #2ea043, #58a6ff);
+    height: 100%; border-radius: 999px;
+    background: linear-gradient(90deg, var(--primary), var(--success));
+    transition: width 0.28s ease;
   }
-  #jsonDrawer { display: none; margin-bottom: 12px; }
-  #ruleJsonArea {
-    width: 100%;
-    height: 240px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  .log-list {
+    max-height: 230px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .log-item {
+    padding: 5px 8px; border-radius: 6px;
+    background: var(--surface-2); border-left: 3px solid var(--primary);
     font-size: 11.5px;
+  }
+  .kbd {
+    display: inline-block; padding: 1px 5px; border-radius: 4px;
+    font-size: 10px; background: var(--surface-3); border: 1px solid var(--border-strong); color: var(--muted);
   }
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">
-    <span>🎮 UniGame-VM v0.7 (5-Primitive Universal Kernel + |V|=1024 纯整数无先验 Token 流)</span>
+<header class="topbar">
+  <div class="brand-row">
+    <div class="brand-logo">
+      <span class="logo-dot"></span>
+      <span>UniGame-VM <span class="mono" style="font-size:12.5px;color:var(--primary-text);">v1.0.0</span></span>
+    </div>
+    <span class="badge purple">7-RISC · 3-VPU · |V|=1024</span>
     <span id="hwSummaryBadge" class="badge">硬件探测中...</span>
     <span id="conservationBadge" class="badge ok">守恒: --</span>
+    <span id="gpuCompatBadge" class="badge">--</span>
   </div>
-  <div class="controls">
-    <label>规则样例:</label>
-    <select id="presetSelect"></select>
-    <label>自定义各家Money:</label>
-    <input id="balancesInput" type="text" placeholder="如: 1800,400,9000 (留空默认)" style="width:155px" />
-    <label>Seed:</label>
-    <input id="seedInput" type="number" value="42" style="width:76px" />
-    <button class="primary" onclick="initEpisode(false)">重开对局</button>
+
+  <div class="toolbar-row">
+    <div class="ctrl-group">
+      <span class="ctrl-label">游戏</span>
+      <select id="presetSelect" style="min-width:195px;font-weight:600;"></select>
+    </div>
+    <div class="ctrl-group">
+      <span class="ctrl-label">Money</span>
+      <input id="balancesInput" type="text" placeholder="默认(如 1800,400)" style="width:128px;" />
+    </div>
+    <div class="ctrl-group">
+      <span class="ctrl-label">Seed</span>
+      <input id="seedInput" type="number" value="42" class="mono" style="width:72px;" />
+    </div>
+    <button class="btn-success" onclick="initEpisode(false)" title="快捷键 R">重开对局 <span class="kbd">R</span></button>
     <button onclick="randomSeedInit()">随机Seed</button>
-    <button onclick="toggleJsonDrawer()">TS规则编辑</button>
-    <label>视角:</label>
-    <select id="viewSelect" onchange="changeObserver()"></select>
+    <div class="ctrl-group">
+      <span class="ctrl-label">视角</span>
+      <select id="viewSelect" onchange="changeObserver()"></select>
+    </div>
+    <button id="studioToggleBtn" onclick="toggleStudioDrawer()">TS 规则与标准库</button>
+    <div class="segmented" id="themeSegment" aria-label="深浅色主题切换">
+      <button type="button" data-theme-opt="light" onclick="setThemePref('light')">☀️ 浅色</button>
+      <button type="button" data-theme-opt="dark" onclick="setThemePref('dark')">🌙 深色</button>
+      <button type="button" data-theme-opt="system" onclick="setThemePref('system')">🖥 系统</button>
+    </div>
   </div>
 </header>
 
 <div class="layout">
-  <main>
-    <div id="jsonDrawer" class="card-box">
-      <div class="box-title">
-        <span>强类型 TypeScript 规则在线编译器（内嵌 Oxc + Boa ~1ms 编译 -> Pass1..3 -> 原生 SIMD / GPU 执行）</span>
-        <div style="display:flex;gap:6px;">
-          <button class="blue" onclick="initEpisode(true)">编译并运行 TS 规则</button>
-          <button onclick="toggleJsonDrawer()">收起</button>
+  <main class="main-col">
+    <!-- Collapsible Live TypeScript & stdlib Studio -->
+    <section id="studioDrawer" class="panel">
+      <div class="panel-hdr">
+        <div class="panel-title">
+          <span>TypeScript 规则在线编译器</span>
+          <span class="badge pub">Oxc + Boa RuntimeLimits -> 3-Pass CFG/IR</span>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <span id="studioReadonlyHint" class="badge warn" style="display:none;">只读标准库参考</span>
+          <button id="compileRunBtn" class="btn-primary" onclick="initEpisode(true)">⚡ 编译并运行 TS</button>
+          <button class="btn-ghost" onclick="toggleStudioDrawer()">收起 ✕</button>
         </div>
       </div>
-      <textarea id="ruleJsonArea" spellcheck="false"></textarea>
-    </div>
+      <div id="studioFileTabs" class="file-tabs"></div>
+      <div id="compileErrorBanner" class="err-banner mono"></div>
+      <textarea id="ruleTsArea" class="mono" spellcheck="false"></textarea>
+    </section>
 
-    <div class="card-box">
-      <div class="box-title">
-        <span id="ruleTitleText">规则加载中...</span>
-        <span id="moneyModeBadge" class="badge pub">Money: --</span>
+    <!-- VM Execution, FrameStack & Global Register Dashboard -->
+    <section class="panel">
+      <div class="panel-hdr">
+        <div class="panel-title">
+          <span id="ruleTitleText">规则加载中...</span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;">
+          <span id="partitionModeBadge" class="badge">--</span>
+          <span id="moneyModeBadge" class="badge pub">Money: --</span>
+          <span id="irMetaBadge" class="badge purple">Blocks: --</span>
+        </div>
       </div>
-      <div id="loweredIrBar" style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;"></div>
+
       <div class="meta-grid" id="stateMetaGrid"></div>
-    </div>
 
-    <div class="card-box">
-      <div class="box-title">
-        <span>各座位状态（Zone 手牌 / Money 余额与防以小博大上限 / 可见性与可行域）</span>
-        <button onclick="resampleCheck()">🎲 IS-MCTS 隐牌重采样检验</button>
+      <div class="frame-bar" id="frameStackBar"></div>
+
+      <div style="margin-top:9px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span class="sub-label">全局权限寄存器组 G[0..15]（琥珀左边框 = 动态属性触发寄存器 · 🔒 = 当前视角不可见）</span>
+          <span id="dynMaskText" class="mono" style="font-size:11px;color:var(--muted);"></span>
+        </div>
+        <div class="reg-strip mono" id="globalRegsGrid"></div>
       </div>
-      <div id="resampleNotice" style="display:none;margin-bottom:8px;padding:6px 10px;border-radius:6px;background:rgba(63,185,80,0.14);border:1px solid var(--accent);color:#7ee787;font-size:12px;"></div>
+    </section>
+
+    <!-- Seats & FOSG Information-Set Grid -->
+    <section class="panel">
+      <div class="panel-hdr">
+        <div class="panel-title">
+          <span>各座位状态与 FOSG 信息集投影</span>
+          <span class="badge">手牌 / 索引槽位 / 座位寄存器 S[0..7] / 资金与可行域</span>
+        </div>
+        <button onclick="resampleCheck()">🎲 IS-MCTS 隐牌重采样校验</button>
+      </div>
+      <div id="resampleNotice" style="display:none;margin-bottom:9px;padding:7px 11px;border-radius:8px;background:var(--success-soft);color:var(--success-text);font-size:12px;font-weight:600;"></div>
       <div class="seat-grid" id="seatsContainer"></div>
-    </div>
+    </section>
 
-    <div class="card-box">
-      <div class="box-title">
-        <span>公共容器区 & 实盘物理牌反向识别 / 百搭消歧测试 (`Pattern.parse_played_cards`)</span>
-        <span id="zonesCountText" class="badge">Stock: 0</span>
+    <!-- Spatial 2D Graph/Grid Board, Public Containers & Physical Card Parser -->
+    <section class="panel">
+      <div class="panel-hdr">
+        <div class="panel-title">
+          <span>空间棋盘拓扑 / 公共容器区 & 物理牌反向识别</span>
+          <span id="zonesCountText" class="badge">Stock: 0</span>
+        </div>
+        <button class="btn-ghost" onclick="toggleShowAllTable()" id="toggleTableBtn" style="font-size:11.5px;">展开全部桌面牌</button>
       </div>
-      <div style="display:flex;gap:6px;align-items:center;margin-bottom:9px;">
-        <input id="parseInput" type="text" placeholder="输入物理牌空格分隔，例如掼蛋: ♥7 ♠7 ♣7 ♦8 ♠8 或 ♠5 ♠6 ♥7 ♠8 ♠9" style="flex:1;" />
-        <button class="blue" onclick="runParseCards()">反向解析牌型</button>
-      </div>
-      <div id="parseResultBox" style="display:none;margin-bottom:9px;padding:6px 9px;border-radius:6px;background:#111827;border:1px solid var(--blue);font-size:12px;"></div>
+
+      <div id="spatialBoardsArea"></div>
       <div id="publicZonesContainer"></div>
-    </div>
 
-    <div class="card-box">
-      <div class="box-title">
-        <span>⚡ 多后端异构加速压测（CPU SIMD vs GPU vs CPU+GPU 同时加速自动择优）</span>
-        <div style="display:flex;gap:6px;align-items:center;">
+      <div style="margin-top:11px;padding-top:10px;border-top:1px solid var(--border);">
+        <div class="sub-label">实盘物理牌反向识别与百搭消歧 (Pattern.parse_played_cards)</div>
+        <div style="display:flex;gap:7px;align-items:center;margin-top:4px;">
+          <input id="parseInput" type="text" placeholder="输入牌面标签空格分隔，如: ♥7 ♠7 ♣7 ♦8 ♠8 或 ♠5 ♠6 ♥7 ♠8 ♠9" style="flex:1;" onkeydown="if(event.key==='Enter')runParseCards()" />
+          <button class="btn-primary" onclick="runParseCards()">反向解析牌型</button>
+        </div>
+        <div id="parseResultBox" style="display:none;margin-top:8px;padding:8px 11px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border);font-size:12px;"></div>
+      </div>
+    </section>
+
+    <!-- 4-Tab Deep Architecture & Heterogeneous Benchmark Inspector -->
+    <section class="panel">
+      <div class="panel-hdr">
+        <div class="segmented" id="deepTabs">
+          <button type="button" class="active" data-dtab="bench" onclick="switchDeepTab('bench')">⚡ 异构加速压测</button>
+          <button type="button" data-dtab="cfg" onclick="switchDeepTab('cfg')">🔀 RISC 基本块与 CFG</button>
+          <button type="button" data-dtab="ir" onclick="switchDeepTab('ir')">📜 Pass-3 IR 指令流</button>
+          <button type="button" data-dtab="rom" onclick="switchDeepTab('rom')">🃏 粒子属性表 (ROM)</button>
+        </div>
+        <div id="benchToolbar" style="display:flex;gap:6px;align-items:center;">
           <select id="benchEpisodes">
             <option value="2048">2,048 局</option>
             <option value="8192">8,192 局</option>
             <option value="16384" selected>16,384 局</option>
           </select>
-          <button class="blue" id="benchBtn" onclick="runBenchmark()">运行全设备压测</button>
+          <button class="btn-primary" id="benchBtn" onclick="runBenchmark()">运行全设备压测</button>
+        </div>
+        <div id="cfgToolbar" style="display:none;gap:6px;align-items:center;">
+          <input id="cfgFilterInput" type="text" placeholder="筛选块名 / RISC类型 / VPU..." style="width:210px;" oninput="renderCfgTable()" />
         </div>
       </div>
-      <div id="benchResultArea" style="color:var(--muted);font-size:12px;">
-        点击「运行全设备压测」实测本机单核、多核 SIMD、全部硬件 GPU 及 CPU+GPU 协同吞吐（含完整 Money 结算）。
+
+      <div id="deepPane_bench">
+        <div id="benchResultArea" style="color:var(--muted);font-size:12px;">
+          点击「运行全设备压测」实测本机单核、多核 SIMD、硬件 GPU (Vulkan/Metal/DX12) 及 CPU+GPU 协同吞吐（含完整零和 Money 结算）。
+        </div>
       </div>
-    </div>
+
+      <div id="deepPane_cfg" style="display:none;">
+        <div class="data-table-wrap">
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th style="width:62px;">PC</th>
+                <th style="width:165px;">基本块标签</th>
+                <th style="width:140px;">7-RISC / 3-VPU</th>
+                <th style="width:115px;">跳转边</th>
+                <th>微操作与条件摘要</th>
+              </tr>
+            </thead>
+            <tbody id="cfgTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="deepPane_ir" style="display:none;">
+        <div id="irListingBox" class="code-box mono" style="max-height:330px;white-space:pre-wrap;"></div>
+      </div>
+
+      <div id="deepPane_rom" style="display:none;">
+        <div class="data-table-wrap">
+          <table class="clean-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>标签</th>
+                <th>Group ↦ 动态</th>
+                <th>Rank ↦ 动态</th>
+                <th>邻接坐标</th>
+                <th>分值</th>
+                <th>静态 ROM attrs[0..3]</th>
+                <th>张数</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody id="romTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
   </main>
 
-  <aside>
-    <div class="card-box">
-      <div class="box-title">
-        <span>执行控制 & 合法动作 (<span id="legalCount">0</span>)</span>
-        <div style="display:flex;gap:5px;">
-          <button onclick="undoStep()">↩ 撤销</button>
-          <button class="primary" onclick="autoStep(1)">单步</button>
-          <button onclick="autoStep(20)">+20步</button>
-          <button class="blue" onclick="autoStep(500)">打到底</button>
+  <!-- Right Sticky Sidebar -->
+  <aside class="sidebar">
+    <section class="panel">
+      <div class="panel-hdr">
+        <div class="panel-title">
+          <span>执行控制 & 合法动作</span>
+          <span id="legalCount" class="badge pub">0</span>
         </div>
+        <span id="undoDepthBadge" class="badge">可撤 0 步</span>
       </div>
+
+      <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;">
+        <button onclick="undoStep()" title="快捷键 Z">↩ 撤销 <span class="kbd">Z</span></button>
+        <button class="btn-success" onclick="autoStep(1)" title="快捷键 Space">▶ 单步 <span class="kbd">␣</span></button>
+        <button onclick="autoStep(20)">+20步</button>
+        <button class="btn-primary" onclick="autoStep(500)">⏭ 打到底</button>
+        <button id="autoPlayBtn" onclick="toggleAutoPlay()">⏯ 连播</button>
+      </div>
+
+      <input id="actionFilterInput" type="text" placeholder="搜索过滤合法动作（牌面 / Op / 目标座位）..." style="width:100%;" oninput="renderActionsList()" />
       <div class="actions-list" id="actionsContainer"></div>
-    </div>
+    </section>
 
-    <div class="card-box">
-      <div class="box-title">
-        <span>🧠 模型纯整数输入流 (|V|=1024, u16[], 零字符串/零牌名先验)</span>
-        <span id="tokenLenBadge" class="badge pub">0 / 2048</span>
+    <section class="panel">
+      <div class="panel-hdr">
+        <div class="panel-title">
+          <span>|V|=1024 纯整数无先验 Token 流</span>
+        </div>
+        <span id="tokenLenBadge" class="badge purple mono">u16[0]</span>
       </div>
-      <div id="tokenMetaLine" style="font-size:11.5px;color:var(--muted);margin-bottom:6px;"></div>
-      <div id="tokenPermLine" style="font-size:11px;font-family:ui-monospace,monospace;padding:5px 7px;border-radius:4px;background:#11161f;border:1px solid var(--border);margin-bottom:6px;max-height:58px;overflow-y:auto;"></div>
-      <div id="tokenStreamBox" style="font-size:11px;font-family:ui-monospace,monospace;padding:6px 7px;border-radius:4px;background:#0d1117;border:1px solid var(--border);max-height:130px;overflow-y:auto;word-break:break-all;color:#7ee787;"></div>
-      <div id="tokenMnemonicBox" style="font-size:10.5px;font-family:ui-monospace,monospace;padding:5px 7px;margin-top:5px;border-radius:4px;background:#11161f;border:1px solid var(--border);max-height:105px;overflow-y:auto;color:#a5d6ff;"></div>
-    </div>
+      <div id="tokenMetaLine" style="font-size:11px;color:var(--muted);margin-bottom:5px;"></div>
+      <div class="bar-track" style="height:5px;margin-bottom:8px;"><div id="tokenBudgetBar" class="bar-fill" style="width:0%"></div></div>
 
-    <div class="card-box">
-      <div class="box-title">
-        <span>状态转移与 Money 结算日志</span>
-        <span id="undoDepthBadge" class="badge">可撤销: 0 步</span>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:4px;">
+        <div class="segmented" id="tokenTabs">
+          <button type="button" class="active" data-ttab="raw" onclick="switchTokenTab('raw')">u16[] 流</button>
+          <button type="button" data-ttab="mnem" onclick="switchTokenTab('mnem')">助记符</button>
+          <button type="button" data-ttab="perm" onclick="switchTokenTab('perm')">对称置换</button>
+          <button type="button" data-ttab="probe" onclick="switchTokenTab('probe')">16维探针</button>
+        </div>
+        <button class="btn-ghost" style="padding:3px 7px;font-size:11px;" onclick="copyTokensJson()">复制</button>
       </div>
-      <div class="log-list" id="logContainer"></div>
-    </div>
+
+      <div id="tokenPane_raw" class="code-box mono" style="max-height:155px;word-break:break-all;color:var(--success-text);"></div>
+      <div id="tokenPane_mnem" class="code-box mono" style="display:none;max-height:155px;color:var(--primary-text);"></div>
+      <div id="tokenPane_perm" class="code-box mono" style="display:none;max-height:155px;"></div>
+      <div id="tokenPane_probe" class="code-box mono" style="display:none;max-height:155px;"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-hdr">
+        <div class="panel-title"><span>状态转移与零和结算时间线</span></div>
+        <span id="eventCountBadge" class="badge">0 条</span>
+      </div>
+      <div id="terminalBanner" style="display:none;margin-bottom:8px;padding:8px 10px;border-radius:8px;background:var(--primary-soft);border:1px solid var(--primary);font-size:12px;"></div>
+      <div class="log-list mono" id="logContainer"></div>
+    </section>
   </aside>
 </div>
 
 <script>
+const HIDDEN_VAR_SENTINEL = -2147483648;
+const PROBE_LABELS = [
+  '座位数/10', '总牌数/384', '初始手牌占比', '未发牌源占比',
+  '暗牌与尾牌保留占比', '洗牌聚集度 κ', '百搭密度', '阵营拓扑编码',
+  '子集算子数/16', '划分算子数/4', '非负账本约束', '防以小博大上限',
+  '离散/区间选择域', '动态座位调度', '子集/墩比较 VPU', '划分胡牌/抢占 VPU'
+];
+
 let presetsMap = {};
+let presetsMeta = {};
+let stdlibMap = {};
+let liveEditorSource = '';
+let activeStudioTab = '__rule__';
 let currentNumSeats = 3;
+let latestSnap = null;
+let showAllTableCards = false;
+let autoPlayTimer = null;
+
+function escHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/* Theme Controller (Light / Dark / System) */
+function applyThemeUI(pref) {
+  const sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const resolved = pref === 'system' ? (sysDark ? 'dark' : 'light') : pref;
+  document.documentElement.setAttribute('data-theme', resolved);
+  document.documentElement.dataset.themePref = pref;
+  document.querySelectorAll('#themeSegment button').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.themeOpt === pref);
+  });
+}
+
+function setThemePref(pref) {
+  try { localStorage.setItem('unigame_theme_pref', pref); } catch (_) {}
+  applyThemeUI(pref);
+}
+
+window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+  const pref = document.documentElement.dataset.themePref || 'system';
+  if (pref === 'system') applyThemeUI('system');
+});
+applyThemeUI(document.documentElement.dataset.themePref || 'system');
+
+/* Tabs & Studio File Switcher */
+function switchDeepTab(tab) {
+  ['bench', 'cfg', 'ir', 'rom'].forEach(k => {
+    document.getElementById('deepPane_' + k).style.display = k === tab ? 'block' : 'none';
+  });
+  document.querySelectorAll('#deepTabs button').forEach(b => {
+    b.classList.toggle('active', b.dataset.dtab === tab);
+  });
+  document.getElementById('benchToolbar').style.display = tab === 'bench' ? 'flex' : 'none';
+  document.getElementById('cfgToolbar').style.display = tab === 'cfg' ? 'flex' : 'none';
+}
+
+function switchTokenTab(tab) {
+  ['raw', 'mnem', 'perm', 'probe'].forEach(k => {
+    document.getElementById('tokenPane_' + k).style.display = k === tab ? 'block' : 'none';
+  });
+  document.querySelectorAll('#tokenTabs button').forEach(b => {
+    b.classList.toggle('active', b.dataset.ttab === tab);
+  });
+}
+
+function rebuildStudioTabs() {
+  const bar = document.getElementById('studioFileTabs');
+  const key = document.getElementById('presetSelect').value || 'live_editor';
+  const tabs = [['__rule__', `✏️ games/${key}.ts`]];
+  Object.keys(stdlibMap).forEach(fn => tabs.push([fn, `📦 ${fn}`]));
+  bar.innerHTML = tabs.map(([id, lbl]) =>
+    `<button type="button" class="${activeStudioTab === id ? 'active-toggle' : ''}" onclick="selectStudioTab('${escHtml(id)}')">${escHtml(lbl)}</button>`
+  ).join('');
+}
+
+function selectStudioTab(id) {
+  const area = document.getElementById('ruleTsArea');
+  if (activeStudioTab === '__rule__') {
+    liveEditorSource = area.value;
+  }
+  activeStudioTab = id;
+  const isRule = id === '__rule__';
+  area.readOnly = !isRule;
+  area.value = isRule ? liveEditorSource : (stdlibMap[id] || '');
+  document.getElementById('studioReadonlyHint').style.display = isRule ? 'none' : 'inline-flex';
+  document.getElementById('compileRunBtn').disabled = !isRule;
+  rebuildStudioTabs();
+}
 
 async function apiPost(path, body) {
   const res = await fetch(path, {
@@ -410,174 +913,469 @@ function rebuildViewSelect(numSeats, activeVal) {
   for (let s = 0; s < numSeats; s++) {
     const o = document.createElement('option');
     o.value = String(s);
-    o.textContent = `🔒 座位 ${s} 信息集视角`;
+    o.textContent = `🔒 座位 ${s} 信息集`;
     sel.appendChild(o);
   }
-  if ([...sel.options].some(o => o.value === String(prev))) {
-    sel.value = String(prev);
-  } else {
-    sel.value = 'god';
-  }
+  sel.value = [...sel.options].some(o => o.value === String(prev)) ? String(prev) : 'god';
 }
 
+/* Card, Tile & Tactical Piece Renderer */
 function cardCssClass(c) {
   if (!c.known) return 'playing-card hidden-card';
   let cls = 'playing-card';
-  if (c.label.includes('万')) cls += ' suit-tile-wan';
-  else if (c.label.includes('筒')) cls += ' suit-tile-tong';
-  else if (c.label.includes('条')) cls += ' suit-tile-tiao';
-  else if (['东','南','西','北','中','发','白'].includes(c.label)) cls += ' suit-honour';
-  else if (c.label.includes('♥') || c.label.includes('♦') || c.label === '大王') cls += ' suit-red';
+  const lbl = c.label || '';
+  if (lbl.includes('万')) cls += ' suit-tile-wan';
+  else if (lbl.includes('筒')) cls += ' suit-tile-tong';
+  else if (lbl.includes('条')) cls += ' suit-tile-tiao';
+  else if (['东','南','西','北','中','发','白'].includes(lbl)) cls += ' suit-honour';
+  else if (lbl.includes('♥') || lbl.includes('♦') || lbl.includes('大王') || (c.suit === 1 || c.suit === 3) && /[♥♦]/.test(lbl)) cls += ' suit-red';
   else cls += ' suit-black';
   if (c.is_wild) cls += ' is-wild';
   if (c.is_public_known_in_hand) cls += ' is-pub-hand';
   return cls;
 }
 
-function renderCardHtml(c) {
+function renderCardHtml(c, showSiteBadge = false) {
   const tags = [];
+  if (showSiteBadge) tags.push(`#${c.site_id}`);
   if (c.is_wild) tags.push('配');
   if (c.is_public_known_in_hand) tags.push('明');
-  if (!c.known) tags.push(`可行:${c.feasible_count}`);
-  const sub = tags.length ? `<span class="card-sub">${tags.join('·')}</span>` : '';
-  return `<div class="${cardCssClass(c)}" title="inst=#${c.inst_idx} mask=0b${c.known_mask.toString(2)} feasible=${c.feasible_count}">
-    <span>${c.label}</span>${sub}
+  if (!c.known) tags.push(`域:${c.feasible_count}`);
+  const sub = tags.length ? `<span class="card-sub">${escHtml(tags.join('·'))}</span>` : '';
+  const tip = `inst=#${c.inst_idx} site=${c.site_id} rank=${c.eff_rank} group=${c.eff_group} mask=0b${c.known_mask.toString(2)} feas=${c.feasible_count}`;
+  return `<div class="${cardCssClass(c)}" title="${escHtml(tip)}">
+    <span>${escHtml(c.label)}</span>${sub}
   </div>`;
 }
 
+/* 2D Spatial Graph & Grid Board Renderer (sites > 1) */
+function renderSpatialBoxHtml(title, sitesCount, cards, edges) {
+  const cols = Math.round(Math.sqrt(sitesCount));
+  const isSquare = cols * cols === sitesCount && sitesCount >= 4 && sitesCount <= 100;
+  const gridCols = isSquare ? cols : Math.min(8, sitesCount);
+  const rows = Math.ceil(sitesCount / gridCols);
+  const cellSize = 68, gap = 14;
+  const width = gridCols * cellSize + (gridCols - 1) * gap;
+  const height = rows * cellSize + (rows - 1) * gap;
+
+  const bySite = {};
+  (cards || []).forEach(c => {
+    if (!bySite[c.site_id]) bySite[c.site_id] = [];
+    bySite[c.site_id].push(c);
+  });
+
+  let svgLines = '';
+  if (edges && edges.length > 0) {
+    svgLines = edges.map(([u, v]) => {
+      if (u >= sitesCount || v >= sitesCount) return '';
+      const ux = (u % gridCols) * (cellSize + gap) + cellSize / 2;
+      const uy = Math.floor(u / gridCols) * (cellSize + gap) + cellSize / 2;
+      const vx = (v % gridCols) * (cellSize + gap) + cellSize / 2;
+      const vy = Math.floor(v / gridCols) * (cellSize + gap) + cellSize / 2;
+      const isDiag = (u % gridCols !== v % gridCols) && (Math.floor(u / gridCols) !== Math.floor(v / gridCols));
+      return `<line x1="${ux}" y1="${uy}" x2="${vx}" y2="${vy}" stroke="var(--board-edge)" stroke-width="${isDiag ? 2 : 1.6}" ${isDiag ? 'stroke-dasharray="4 3"' : ''} opacity="0.72" />`;
+    }).join('');
+  }
+
+  let cellsHtml = '';
+  for (let s = 0; s < sitesCount; s++) {
+    const occupants = bySite[s] || [];
+    const occCls = occupants.length > 0 ? 'spatial-cell occupied' : 'spatial-cell';
+    const inner = occupants.length > 0
+      ? renderCardHtml(occupants[occupants.length - 1], false)
+      : `<span class="mono" style="font-size:11px;color:var(--muted);opacity:0.45;">空</span>`;
+    cellsHtml += `<div class="${occCls}">
+      <span class="site-tag mono">#${s}</span>
+      ${inner}
+    </div>`;
+  }
+
+  return `<div style="margin-bottom:10px;">
+    <div class="sub-label">${escHtml(title)} (${sitesCount} 物理坐标格${edges && edges.length ? ` · ${edges.length} 条图邻接边` : ''})</div>
+    <div class="spatial-board-wrap">
+      <div class="spatial-stage" style="width:${width}px;height:${height}px;">
+        <svg class="spatial-svg" viewBox="0 0 ${width} ${height}">${svgLines}</svg>
+        <div class="spatial-grid" style="grid-template-columns:repeat(${gridCols}, ${cellSize}px);">${cellsHtml}</div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function formatRegVal(v) {
+  return v === HIDDEN_VAR_SENTINEL ? '🔒' : String(v);
+}
+
+function actionOpBadge(kind) {
+  const map = {
+    'Pass': ['warn', 'PASS'],
+    'SelectOption': ['cyan', 'SELECT'],
+    'TransferCards': ['purple', 'XFER'],
+    'EmitSubset': ['ok', 'SUBSET'],
+    'ExposeTuple': ['pub', 'TUPLE'],
+    'DeclarePartition': ['danger', 'PART']
+  };
+  const [cls, txt] = map[kind] || ['', String(kind)];
+  return `<span class="badge ${cls} mono">${txt}</span>`;
+}
+
+function blockKindBadge(kindTag, vpuTag) {
+  const kmap = {
+    'GuardJump': 'warn',
+    'KeeperOp': 'cyan',
+    'RandomOp': 'purple',
+    'PlayerSelect': 'pub',
+    'CallSub': 'danger',
+    'RetSub': 'danger',
+    'PlayerYield': 'ok'
+  };
+  const cls = kmap[kindTag] || '';
+  let out = `<span class="badge ${cls} mono">${escHtml(kindTag)}</span>`;
+  if (vpuTag) out += ` <span class="badge purple mono">${escHtml(vpuTag.replace('Vpu', 'VPU:'))}</span>`;
+  return out;
+}
+
+function renderPerSeatRack(sitesCap, cards) {
+  const bySite = {};
+  (cards || []).forEach(c => { bySite[c.site_id] = c; });
+  let html = '<div class="rack-grid">';
+  for (let idx = 0; idx < sitesCap; idx++) {
+    const c = bySite[idx];
+    html += `<div class="rack-slot">
+      <span class="slot-idx mono">槽 #${idx}</span>
+      ${c ? renderCardHtml(c, false) : '<span style="font-size:10.5px;color:var(--muted);opacity:0.4;">—</span>'}
+    </div>`;
+  }
+  html += '</div>';
+  return html;
+}
+
 function renderSnapshot(snap) {
+  latestSnap = snap;
   const obs = snap.observation;
   const rep = snap.compile_report;
+
+  if (obs.pending_mode === 'Terminal' && autoPlayTimer) {
+    stopAutoPlay();
+  }
+
   if (rep.num_seats !== currentNumSeats) {
     currentNumSeats = rep.num_seats;
     rebuildViewSelect(currentNumSeats, obs.observer_seat === null ? 'god' : String(obs.observer_seat));
   }
 
   document.getElementById('ruleTitleText').textContent = rep.title;
-  document.getElementById('moneyModeBadge').textContent = `💰 Money: ${rep.money_mode_summary}`;
-  document.getElementById('loweredIrBar').innerHTML = (rep.lowered_ir_ops || [])
-    .map(op => `<span class="badge">${op}</span>`)
-    .join(' <span style="color:var(--muted)">→</span> ');
+  document.getElementById('partitionModeBadge').textContent = `阵营: ${rep.partition_mode || '--'}`;
+  document.getElementById('moneyModeBadge').textContent = `💰 ${rep.money_mode_summary}`;
+  document.getElementById('irMetaBadge').textContent = `${rep.num_blocks || 0} RISC 块 · ${rep.canonical_token_len} IR Tokens`;
+
+  const gpuB = document.getElementById('gpuCompatBadge');
+  if (rep.gpu_compatible) {
+    gpuB.className = 'badge ok';
+    gpuB.textContent = 'GPU WGSL + CPU SIMD';
+  } else {
+    gpuB.className = 'badge cyan';
+    gpuB.textContent = 'CPU 16T AVX2 完备';
+  }
 
   const cBadge = document.getElementById('conservationBadge');
   if (obs.conservation_ok) {
     cBadge.className = 'badge ok';
-    cBadge.textContent = `粒子守恒: OK (${rep.total_cards}张)`;
+    cBadge.textContent = `粒子守恒 OK (${rep.total_cards}张/${rep.num_types}类)`;
   } else {
-    cBadge.className = 'badge warn';
+    cBadge.className = 'badge danger';
     cBadge.textContent = '粒子守恒异常!';
   }
-  document.getElementById('undoDepthBadge').textContent = `可撤销: ${snap.undo_depth} 步`;
+  document.getElementById('undoDepthBadge').textContent = `可撤 ${snap.undo_depth} 步`;
 
   const lastPlayStr = obs.mem_last_play.occupied
-    ? `座位${obs.mem_last_play.owner_seat} · T${obs.mem_last_play.tier} · Key=${obs.mem_last_play.primary_key} (${obs.mem_last_play.card_count}张)`
+    ? `座${obs.mem_last_play.owner_seat} · T${obs.mem_last_play.tier} · K=${obs.mem_last_play.primary_key} (${obs.mem_last_play.card_count}张)`
     : '空 (自由领出)';
+  const lastSingleStr = obs.mem_last_discard && obs.mem_last_discard.occupied
+    ? `座${obs.mem_last_discard.owner_seat} · type#${obs.mem_last_discard.single_type_id}`
+    : '空';
   const winnerStr = obs.winner_team >= 0
-    ? `队伍 ${obs.winner_team} 胜`
-    : (obs.pending_mode === 'Terminal' ? '流局 / 已查叫' : '进行中');
+    ? `队伍 ${obs.winner_team} 获胜`
+    : (obs.pending_mode === 'Terminal' ? '终局结算完成' : '对局进行中');
 
   const metaItems = [
-    ['阶段 / 调度器', `Stage #${obs.phase_idx} · ${obs.pending_mode}`],
-    ['当前行动 / 重发次数', `${obs.pending_mode === 'Terminal' ? '终局' : '座位 ' + obs.current_seat} · 重发 ${obs.redeal_count} 次`],
-    ['步数 / 全局倍率', `${obs.step_count} 步 · 全局 x${obs.global_mult}`],
-    ['Money 底池 / 台费', `Pot: ${obs.money_pot} | 已扣台费: ${obs.money_rake}`],
-    ['终局状态 / 指示牌', `${winnerStr}${obs.indicator_label ? ' · 翻牌:' + obs.indicator_label : ''}`],
-    ['记忆槽 LAST_PLAY', lastPlayStr],
-    ['余牌 / 盲废牌堆', `Stock: ${obs.stock_remaining} | 盲废牌: ${obs.dead_pool_count}`],
-    ['寄存器 C[0..2]', `[${obs.counters.slice(0,3).join(', ')}]`],
+    ['程序计数器 PC / 当前块', `B${obs.phase_idx} · @${obs.block_id}`],
+    ['调度器 & 当前行动方', `${obs.pending_mode} · ${obs.pending_mode === 'Terminal' ? 'HALT' : '座位 ' + obs.current_seat} (主/庄:${obs.pivot_seat})`],
+    ['步数 / 连续Pass / 重发', `${obs.step_count} / ${rep.max_steps_guard || 600} 步 · Pass:${obs.consecutive_passes || 0} · 重发:${obs.redeal_count}`],
+    ['Money 底池 / 台费 / 倍率', `Pot ${obs.money_pot} · 台费 ${obs.money_rake} · 全局 x${obs.global_mult}`],
+    ['记忆槽 ACTIVE_SUBSET', lastPlayStr],
+    ['记忆槽 LAST_SINGLE & 墩分', `${lastSingleStr} · 暂存分:${obs.trick_points_acc}`],
+    ['牌源余量 / 暗牌池', `Box[0] 余:${obs.stock_remaining} · Box[3] 暗:${obs.dead_pool_count}`],
+    ['终局状态 / 翻牌指示', `${winnerStr}${obs.indicator_label ? ' · 指示:' + obs.indicator_label : ''}`],
   ];
   document.getElementById('stateMetaGrid').innerHTML = metaItems
-    .map(([k, v]) => `<div class="kv"><div class="k">${k}</div><div class="v">${v}</div></div>`)
+    .map(([k, v]) => `<div class="kv-card"><div class="k">${escHtml(k)}</div><div class="v">${escHtml(v)}</div></div>`)
     .join('');
 
+  /* FrameStack[0..8] Call / Interrupt Return Stack */
+  const fbar = document.getElementById('frameStackBar');
+  const frames = obs.frame_stack || [];
+  if (frames.length === 0) {
+    fbar.innerHTML = `<span class="badge">FrameStack 深度 0/8</span><span style="color:var(--muted);font-size:11.5px;">当前位于顶层控制流（无活跃 CALL 子程序或 PriorityInterrupt 压栈帧）</span>`;
+  } else {
+    const chain = frames.map(f =>
+      `<span class="badge warn mono">#${f.depth} ret->B${f.return_pc}(@${escHtml(f.return_block_id)})${f.restore_actor ? ' 恢复座' + f.saved_actor : ''}</span>`
+    ).join(' <span style="color:var(--muted)">▸</span> ');
+    fbar.innerHTML = `<span class="badge danger">FrameStack 深度 ${obs.frame_depth}/8</span> ${chain} <span style="color:var(--muted)">▸</span> <span class="badge ok mono">当前 B${obs.phase_idx}(@${escHtml(obs.block_id)})</span>`;
+  }
+
+  /* Global Registers G[0..15] */
+  const dynMask = rep.dyn_attr_regs_mask || 0;
+  document.getElementById('dynMaskText').textContent = dynMask ? `dyn_attr_regs_mask = 0x${dynMask.toString(16).padStart(4, '0')}` : '无动态牌面属性映射';
+  document.getElementById('globalRegsGrid').innerHTML = (obs.counters || []).map((v, idx) => {
+    const isDyn = (dynMask & (1 << idx)) !== 0;
+    const isNz = v !== 0 && v !== HIDDEN_VAR_SENTINEL;
+    const cls = `reg-cell${isNz ? ' nonzero' : ''}${isDyn ? ' dyn-trigger' : ''}`;
+    return `<div class="${cls}" title="GlobalVar[${idx}]${isDyn ? ' (动态百搭/主级触发寄存器)' : ''}"><span class="rk">G${idx}</span><span class="rv">${escHtml(formatRegVal(v))}</span></div>`;
+  }).join('');
+
+  /* Seats Grid */
   const seatsHtml = obs.seats.map(s => {
     const isTurn = obs.pending_mode !== 'Terminal' && obs.current_seat === s.seat;
+    const isPivot = obs.pivot_seat === s.seat;
     const bal = obs.money_balance[s.seat];
     const cap = obs.money_entry_cap[s.seat];
     const delta = obs.money_net_delta[s.seat];
+    const deltaCls = delta > 0 ? 'color:var(--success-text)' : (delta < 0 ? 'color:var(--danger-text)' : 'color:var(--muted)');
     const deltaStr = delta > 0 ? `+${delta}` : `${delta}`;
     const plays = obs.play_counts[s.seat];
-    const meldsHtml = s.open_meld_cards.length > 0
-      ? `<div style="margin-top:6px;font-size:11px;color:var(--muted);">明副露 / 吃碰杠区:</div>
-         <div class="cards-wrap">${s.open_meld_cards.map(renderCardHtml).join('')}</div>`
+    const pts = obs.captured_points[s.seat];
+
+    const sregs = (s.seat_regs || []).map((val, rIdx) => {
+      const hidden = val === HIDDEN_VAR_SENTINEL;
+      const nz = !hidden && val !== 0;
+      if (!nz && !hidden && rIdx >= 4) return '';
+      return `<span class="sreg-chip mono ${nz ? 'nz' : ''}" title="SeatVar[${s.seat}, ${rIdx}]">S${rIdx}=${escHtml(formatRegVal(val))}</span>`;
+    }).filter(Boolean).join('');
+
+    let pubSlotHtml = '';
+    if ((s.seat_public_sites || 1) > 1) {
+      pubSlotHtml = `<div style="margin-top:7px;"><div class="sub-label">索引装备/判定槽 Box[Seat ${s.seat}, 1] (${s.seat_public_sites} 槽)</div>${renderPerSeatRack(s.seat_public_sites, s.open_meld_cards)}</div>`;
+    } else if (s.open_meld_cards.length > 0) {
+      pubSlotHtml = `<div style="margin-top:7px;"><div class="sub-label">公开副露 / 明牌容器 Box[Seat ${s.seat}, 1]</div><div class="cards-wrap">${s.open_meld_cards.map(c => renderCardHtml(c, false)).join('')}</div></div>`;
+    }
+
+    const slot2Html = (s.seat_slot2_cards && s.seat_slot2_cards.length > 0)
+      ? `<div style="margin-top:7px;"><div class="sub-label">扩展私有槽 Box[Seat ${s.seat}, 2]</div><div class="cards-wrap">${s.seat_slot2_cards.map(c => renderCardHtml(c, false)).join('')}</div></div>`
       : '';
-    const elimHtml = s.deduced_eliminated_labels.length > 0
-      ? `<div style="margin-top:6px;font-size:11px;color:#e3b341;">演绎已排除: ${s.deduced_eliminated_labels.join(', ')}</div>`
+
+    const elimDeduceHtml = s.deduced_eliminated_labels.length > 0
+      ? `<div style="margin-top:7px;font-size:11px;color:var(--amber-text);">公开演绎已排除 (${s.deduced_eliminated_labels.length}类): ${escHtml(s.deduced_eliminated_labels.slice(0, 22).join(', '))}${s.deduced_eliminated_labels.length > 22 ? ' ...' : ''}</div>`
       : '';
-    return `<div class="seat-panel ${isTurn ? 'active-turn' : ''}">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px;">
-        <div>
-          <strong>座位 ${s.seat}</strong>
-          <span class="badge">队 ${s.team === 255 ? '待定' : s.team}</span>
+
+    return `<div class="seat-card ${isTurn ? 'active-turn' : ''} ${s.eliminated ? 'is-eliminated' : ''}">
+      <div class="seat-top">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:5px;">
+          <strong style="font-size:13.5px;">座位 ${s.seat}</strong>
+          ${isPivot ? '<span class="badge warn">Pivot/庄</span>' : ''}
+          <span class="badge">队 ${s.team === 255 ? '未知' : s.team}</span>
           <span class="badge">x${obs.seat_mult[s.seat]}</span>
-          <span class="badge">出手 ${plays} 次</span>
-          ${isTurn ? '<span class="badge ok">行动中</span>' : ''}
+          <span class="badge">出 ${plays}${pts ? ' · 分 ' + pts : ''}</span>
+          ${isTurn ? '<span class="badge ok">● 行动中</span>' : ''}
+          ${s.finished ? `<span class="badge pub">✓ 第${s.finish_rank || 1}出完</span>` : ''}
+          ${s.eliminated ? '<span class="badge danger">✕ 已淘汰</span>' : ''}
         </div>
-        <div style="font-size:12px;">
-          手牌: <strong>${s.hand_count}</strong> | 💰 <strong>${bal}</strong> (${deltaStr} · 赢上限:${cap})
+        <div class="mono" style="font-size:12px;">
+          手牌 <strong>${s.hand_count}</strong> · 💰 <strong>${bal}</strong> <span style="${deltaCls};font-weight:700;">(${deltaStr})</span> <span style="color:var(--muted);font-size:11px;">上限:${cap}</span>
         </div>
       </div>
-      <div class="cards-wrap">${s.hand_cards.map(renderCardHtml).join('') || '<span style="color:var(--muted);font-size:12px;">(已出完)</span>'}</div>
-      ${meldsHtml}
-      ${elimHtml}
+      ${sregs ? `<div class="seat-regs-row">${sregs}</div>` : ''}
+      <div class="cards-wrap">${s.hand_cards.map(c => renderCardHtml(c, false)).join('') || '<span style="color:var(--muted);font-size:12px;">(空)</span>'}</div>
+      ${pubSlotHtml}
+      ${slot2Html}
+      ${elimDeduceHtml}
     </div>`;
   }).join('');
   document.getElementById('seatsContainer').innerHTML = seatsHtml;
 
+  /* Spatial Boards (sites > 1) & Public Containers */
+  const decls = rep.box_decls || [];
+  const pubDecl = decls.find(d => !d.per_seat && d.slot === 1);
+  let boardsHtml = '';
+  if ((obs.public_box_sites || 1) > 1) {
+    boardsHtml += renderSpatialBoxHtml('空间拓扑主容器 Box[1]', obs.public_box_sites, obs.table_cards, pubDecl ? pubDecl.edges : []);
+  }
+  (obs.extra_global_boxes || []).forEach(([bid, sitesN, bcards]) => {
+    const bd = decls.find(d => !d.per_seat && d.slot === bid);
+    if (sitesN > 1) {
+      boardsHtml += renderSpatialBoxHtml(`扩展空间容器 Box[${bid}]`, sitesN, bcards, bd ? bd.edges : []);
+    }
+  });
+  document.getElementById('spatialBoardsArea').innerHTML = boardsHtml;
+
+  const stgLen = (obs.staging_cards || []).length;
   document.getElementById('zonesCountText').textContent =
-    `底牌: ${obs.bonus_cards.length} | 桌面: ${obs.table_cards.length} | 未明牌种: ${obs.unknown_type_pool.length}`;
+    `底牌 Box[2]: ${obs.bonus_cards.length} · 暂存 Box[4]: ${stgLen} · 公共 Box[1]: ${obs.table_cards.length} · 未知牌种: ${obs.unknown_type_pool.length}`;
 
   let pubHtml = '';
   if (obs.bonus_cards.length > 0) {
-    pubHtml += `<div style="margin-bottom:8px;"><span style="color:var(--muted);font-size:12px;">底牌区 (ZONE_BONUS):</span>
-      <div class="cards-wrap">${obs.bonus_cards.map(renderCardHtml).join('')}</div></div>`;
+    pubHtml += `<div style="margin-bottom:9px;"><div class="sub-label">底牌 / 翻亮辅助区 Box[2] (${obs.bonus_cards.length})</div>
+      <div class="cards-wrap">${obs.bonus_cards.map(c => renderCardHtml(c, false)).join('')}</div></div>`;
   }
-  pubHtml += `<div style="margin-bottom:8px;"><span style="color:var(--muted);font-size:12px;">桌面公共出牌/舍牌区 (最近 36 张):</span>
-    <div class="cards-wrap">${obs.table_cards.slice(-36).map(renderCardHtml).join('') || '<span style="color:var(--muted)">暂无</span>'}</div></div>`;
-
+  if (stgLen > 0) {
+    pubHtml += `<div style="margin-bottom:9px;"><div class="sub-label">暂存结算区 Box[4] (${stgLen})</div>
+      <div class="cards-wrap">${obs.staging_cards.map(c => renderCardHtml(c, true)).join('')}</div></div>`;
+  }
+  (obs.extra_global_boxes || []).forEach(([bid, sitesN, bcards]) => {
+    if (sitesN <= 1 && bcards.length > 0) {
+      pubHtml += `<div style="margin-bottom:9px;"><div class="sub-label">全局容器 Box[${bid}] (${bcards.length})</div>
+        <div class="cards-wrap">${bcards.map(c => renderCardHtml(c, false)).join('')}</div></div>`;
+    }
+  });
+  if ((obs.public_box_sites || 1) <= 1) {
+    const shown = showAllTableCards ? obs.table_cards : obs.table_cards.slice(-36);
+    pubHtml += `<div style="margin-bottom:9px;"><div class="sub-label">桌面公共出牌 / 舍牌区 Box[1] (显示 ${shown.length} / ${obs.table_cards.length})</div>
+      <div class="cards-wrap">${shown.map(c => renderCardHtml(c, false)).join('') || '<span style="color:var(--muted)">暂无</span>'}</div></div>`;
+  }
   if (obs.observer_seat !== null) {
     const poolBadges = obs.unknown_type_pool
-      .map(([tid, lbl, cnt]) => `<span class="badge">${lbl} ×${cnt}</span>`)
+      .map(([_, lbl, cnt]) => `<span class="badge">${escHtml(lbl)} ×${cnt}</span>`)
       .join(' ');
-    pubHtml += `<div style="margin-top:8px;"><span style="color:var(--muted);font-size:12px;">当前视角未知牌池严格守恒统计:</span>
-      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:5px;">${poolBadges || '全部明知'}</div></div>`;
+    pubHtml += `<div style="margin-top:8px;"><div class="sub-label">当前视角未知牌池严格粒子守恒统计</div>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">${poolBadges || '<span class="badge ok">全部明知</span>'}</div></div>`;
   }
   document.getElementById('publicZonesContainer').innerHTML = pubHtml;
 
-  const mt = snap.model_tokens;
-  document.getElementById('legalCount').textContent = snap.legal_actions.length;
-  document.getElementById('actionsContainer').innerHTML = snap.legal_actions
-    .map(a => {
-      const actToks = (mt && mt.legal_action_tokens && mt.legal_action_tokens[a.index])
-        ? `[${mt.legal_action_tokens[a.index].join(',')}]`
-        : '';
-      return `<button class="action-btn" onclick="stepAction(${a.index})" title="Model Action u16[]: ${actToks}">
-        <span><strong>#${a.index}</strong> [座${a.actor}] ${a.label}</span>
-        <span class="badge">T${a.tier}·B${a.macro_bucket}</span>
-      </button>`;
-    })
-    .join('') || '<div style="color:var(--muted);padding:8px;">已终局，可查看各家 Money 结算明细或点上方「重开对局」。</div>';
+  /* Deep Inspector Tabs: CFG, IR, CardDef ROM */
+  renderCfgTable();
+  document.getElementById('irListingBox').textContent = (rep.lowered_ir_ops || []).join('\n');
+  renderRomTable();
 
+  /* Legal Actions & Filter */
+  document.getElementById('legalCount').textContent = snap.legal_actions.length;
+  renderActionsList();
+
+  /* |V|=1024 Model Tokens */
+  const mt = snap.model_tokens;
   if (mt) {
-    const capTxt = mt.max_seq_len ? `${mt.total_seq_len} / ${mt.max_seq_len}` : `${mt.total_seq_len} (无上限)`;
-    document.getElementById('tokenLenBadge').textContent = `u16[${capTxt}]`;
+    const maxLen = mt.max_seq_len || 2048;
+    const pct = Math.min(100, Math.round((mt.total_seq_len / maxLen) * 100));
+    document.getElementById('tokenLenBadge').textContent = `u16[${mt.total_seq_len}/${maxLen}]`;
+    document.getElementById('tokenBudgetBar').style.width = `${pct}%`;
     document.getElementById('tokenMetaLine').textContent =
-      `Prefix=${mt.static_prefix_len} + History=${mt.history_section_len} (滑窗裁剪:${mt.truncated_history_steps}步) + Decision=${mt.decision_frame_len} | 词表=0..${mt.vocab_size - 1}`;
-    const permPreview = (mt.debug_card_bijection || []).slice(0, 18)
-      .map(([tid, ctok]) => `type_${tid}↦C#${String(ctok).padStart(3,'0')}`).join('  ');
-    document.getElementById('tokenPermLine').textContent =
-      `本局随机对称双射 (0..127): ${permPreview}${mt.debug_card_bijection.length > 18 ? ' ...' : ''}`;
-    const tailRaw = mt.sequence_tokens.slice(-140);
-    document.getElementById('tokenStreamBox').textContent =
-      `raw u16[] (末尾 ${tailRaw.length}/${mt.total_seq_len}): [${tailRaw.join(', ')}]`;
-    document.getElementById('tokenMnemonicBox').textContent =
-      `无先验符号反汇编: ${(mt.debug_mnemonics_preview || []).join(' ')}`;
+      `Prefix=${mt.static_prefix_len} + History=${mt.history_section_len} (裁剪:${mt.truncated_history_steps}) + Decision=${mt.decision_frame_len} · |V|=${mt.vocab_size}`;
+    const tailRaw = mt.sequence_tokens.slice(-180);
+    document.getElementById('tokenPane_raw').textContent =
+      `// 末尾 ${tailRaw.length} / ${mt.total_seq_len} tokens\n[${tailRaw.join(', ')}]`;
+    document.getElementById('tokenPane_mnem').textContent =
+      (mt.debug_mnemonics_preview || []).join(' ');
+    document.getElementById('tokenPane_perm').textContent =
+      (mt.debug_card_bijection || [])
+        .map(([tid, ctok]) => `type_${String(tid).padStart(2,'0')} ↦ C#${String(ctok).padStart(3,'0')}`)
+        .join('   ');
+    document.getElementById('tokenPane_probe').innerHTML = (rep.rule_probe || []).map((val, i) =>
+      `<div style="display:flex;justify-content:space-between;padding:2px 0;border-bottom:1px dashed var(--border);">
+        <span>P[${String(i).padStart(2,'0')}] ${escHtml(PROBE_LABELS[i] || '')}</span>
+        <strong>${Number(val).toFixed(4)}</strong>
+      </div>`
+    ).join('');
   }
 
+  /* Terminal Settlement Banner & Event Log */
+  const tban = document.getElementById('terminalBanner');
+  if (obs.pending_mode === 'Terminal') {
+    tban.style.display = 'block';
+    const deltas = obs.money_net_delta.map((d, i) => `座${i}: ${d > 0 ? '+' + d : d} (余 ${obs.money_balance[i]})`).join(' · ');
+    tban.innerHTML = `<strong>🏁 对局已终局 (${escHtml(winnerStr)})</strong><div class="mono" style="margin-top:3px;">${escHtml(deltas)}</div>`;
+  } else {
+    tban.style.display = 'none';
+  }
+
+  document.getElementById('eventCountBadge').textContent = `${snap.events.length} 条`;
   document.getElementById('logContainer').innerHTML = snap.events
     .slice().reverse()
-    .map(e => `<div class="log-item">[Step ${e.step}] ${e.text}</div>`)
-    .join('') || '<div style="color:var(--muted)">尚无记录</div>';
+    .map(e => `<div class="log-item"><span style="color:var(--primary-text);font-weight:700;">[Step ${e.step}]</span> ${escHtml(e.text)}</div>`)
+    .join('') || '<div style="color:var(--muted);padding:4px;">尚无状态转移事件</div>';
+}
+
+function renderCfgTable() {
+  if (!latestSnap) return;
+  const rep = latestSnap.compile_report;
+  const obs = latestSnap.observation;
+  const q = (document.getElementById('cfgFilterInput').value || '').trim().toLowerCase();
+  const retPcs = new Set((obs.frame_stack || []).map(f => f.return_pc));
+  const rows = (rep.blocks_summary || []).filter(b => {
+    if (!q) return true;
+    return (`b${b.pc} ${b.id} ${b.kind_tag} ${b.vpu_tag || ''} ${b.summary}`).toLowerCase().includes(q);
+  }).map(b => {
+    const isCur = obs.pending_mode !== 'Terminal' && obs.phase_idx === b.pc;
+    const isRet = retPcs.has(b.pc);
+    const trCls = isCur ? 'pc-active' : (isRet ? 'pc-return' : '');
+    const e0 = b.primary_next !== null && b.primary_next !== undefined ? `B${b.primary_next}` : 'HALT';
+    const e1 = b.alt_next !== null && b.alt_next !== undefined ? ` / B${b.alt_next}` : '';
+    return `<tr class="${trCls}">
+      <td class="mono"><strong>B${b.pc}</strong>${isCur ? ' ◀' : ''}${isRet ? ' ↩' : ''}</td>
+      <td class="mono">@${escHtml(b.id)}</td>
+      <td>${blockKindBadge(b.kind_tag, b.vpu_tag)}</td>
+      <td class="mono">→ ${e0}${e1}</td>
+      <td class="mono" style="font-size:11px;color:var(--text-2);word-break:break-all;">${escHtml(b.summary)}</td>
+    </tr>`;
+  }).join('');
+  document.getElementById('cfgTableBody').innerHTML = rows || '<tr><td colspan="5" style="color:var(--muted)">无匹配基本块</td></tr>';
+}
+
+function renderRomTable() {
+  if (!latestSnap) return;
+  const rep = latestSnap.compile_report;
+  const obs = latestSnap.observation;
+  const wildSet = new Set(obs.wild_type_ids || []);
+  document.getElementById('romTableBody').innerHTML = (rep.cards_rom || []).map(c => {
+    const eg = obs.eff_groups && obs.eff_groups[c.id] !== undefined ? obs.eff_groups[c.id] : c.group;
+    const er = obs.eff_ranks && obs.eff_ranks[c.id] !== undefined ? obs.eff_ranks[c.id] : c.rank;
+    const isW = wildSet.has(c.id);
+    const gTxt = eg !== c.group ? `${c.group} ↦ <strong>${eg}</strong>` : `${c.group}`;
+    const rTxt = er !== c.rank ? `${c.rank} ↦ <strong>${er}</strong>` : `${c.rank}`;
+    return `<tr>
+      <td class="mono">#${c.id}</td>
+      <td><strong>${escHtml(c.label)}</strong></td>
+      <td class="mono">${gTxt}</td>
+      <td class="mono">${rTxt}</td>
+      <td class="mono">[${(c.coords || []).join(', ')}]</td>
+      <td class="mono">${c.score || 0}</td>
+      <td class="mono">[${(c.attrs || [0,0,0,0]).join(', ')}]</td>
+      <td class="mono">×${c.count}</td>
+      <td>${isW ? '<span class="badge danger">配牌/Wild</span>' : '<span style="color:var(--muted)">常规</span>'}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderActionsList() {
+  if (!latestSnap) return;
+  const mt = latestSnap.model_tokens;
+  const q = (document.getElementById('actionFilterInput').value || '').trim().toLowerCase();
+  const items = latestSnap.legal_actions.filter(a => {
+    if (!q) return true;
+    return (`#${a.index} 座${a.actor} ${a.kind} ${a.label}`).toLowerCase().includes(q);
+  });
+  if (latestSnap.legal_actions.length === 0) {
+    document.getElementById('actionsContainer').innerHTML =
+      '<div style="color:var(--muted);padding:10px;text-align:center;">已到达终局 (Terminal)，可在下方查看零和结算或点击「重开对局」。</div>';
+    return;
+  }
+  document.getElementById('actionsContainer').innerHTML = items.map(a => {
+    const actToks = (mt && mt.legal_action_tokens && mt.legal_action_tokens[a.index])
+      ? `[${mt.legal_action_tokens[a.index].join(', ')}]`
+      : '';
+    return `<button class="action-btn" onclick="stepAction(${a.index})" title="候选动作 u16[]: ${escHtml(actToks)}">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        <span class="mono" style="color:var(--muted);font-size:11.5px;">#${a.index}</span>
+        ${actionOpBadge(a.kind)}
+        <span class="badge">座${a.actor}</span>
+        <span style="word-break:break-word;">${escHtml(a.label)}</span>
+      </div>
+      <span class="badge mono">T${a.tier}·B${a.macro_bucket}</span>
+    </button>`;
+  }).join('') || '<div style="color:var(--muted);padding:8px;">无匹配过滤条件的动作</div>';
+}
+
+function toggleShowAllTable() {
+  showAllTableCards = !showAllTableCards;
+  document.getElementById('toggleTableBtn').textContent = showAllTableCards ? '仅看最近 36 张' : '展开全部桌面牌';
+  if (latestSnap) renderSnapshot(latestSnap);
 }
 
 async function loadPresets() {
@@ -585,44 +1383,63 @@ async function loadPresets() {
   const data = await res.json();
   const hw = data.hardware;
   const gpuNames = hw.gpus.length > 0 ? hw.gpus.map(g => `${g.name} (${g.backend})`).join(' + ') : '无GPU';
-  document.getElementById('hwSummaryBadge').textContent =
-    `CPU: ${hw.cpu_threads}T ${hw.cpu_simd} | GPU: ${gpuNames}`;
+  document.getElementById('hwSummaryBadge').textContent = `CPU ${hw.cpu_threads}T ${hw.cpu_simd} · ${gpuNames}`;
+
+  stdlibMap = {};
+  (data.stdlib_files || []).forEach(f => { stdlibMap[f.filename] = f.source; });
 
   const sel = document.getElementById('presetSelect');
   sel.innerHTML = '';
   data.presets.forEach(p => {
     presetsMap[p.key] = p.spec_json;
+    presetsMeta[p.key] = p;
     const o = document.createElement('option');
     o.value = p.key;
-    o.textContent = p.title;
+    o.textContent = `${p.key} (${p.num_seats}座·${p.num_blocks}块${p.gpu_compatible ? '·GPU' : ''}) — ${p.title.slice(0, 26)}`;
     sel.appendChild(o);
   });
   sel.onchange = () => {
-    document.getElementById('ruleJsonArea').value = presetsMap[sel.value] || '';
+    liveEditorSource = presetsMap[sel.value] || '';
+    activeStudioTab = '__rule__';
+    selectStudioTab('__rule__');
     initEpisode(false);
   };
-  document.getElementById('ruleJsonArea').value = presetsMap[sel.value] || '';
+  liveEditorSource = presetsMap[sel.value] || '';
+  selectStudioTab('__rule__');
   await initEpisode(false);
 }
 
-async function initEpisode(useCustomJson) {
+async function initEpisode(useCustomTs) {
+  stopAutoPlay();
   document.getElementById('resampleNotice').style.display = 'none';
+  const errBox = document.getElementById('compileErrorBanner');
+  errBox.style.display = 'none';
+
   const key = document.getElementById('presetSelect').value;
   const seed = parseInt(document.getElementById('seedInput').value || '42', 10);
-  if (!useCustomJson) {
-    document.getElementById('ruleJsonArea').value = presetsMap[key] || '';
+  if (!useCustomTs) {
+    liveEditorSource = presetsMap[key] || '';
+    if (activeStudioTab === '__rule__') {
+      document.getElementById('ruleTsArea').value = liveEditorSource;
+    }
+    rebuildStudioTabs();
+  } else if (activeStudioTab === '__rule__') {
+    liveEditorSource = document.getElementById('ruleTsArea').value;
   }
+
   try {
     const snap = await apiPost('/api/init', {
-      preset_key: useCustomJson ? null : key,
-      custom_spec_json: useCustomJson ? document.getElementById('ruleJsonArea').value : null,
+      preset_key: useCustomTs ? null : key,
+      custom_spec_json: useCustomTs ? liveEditorSource : null,
       custom_balances: parseCustomBalances(),
       seed: seed,
       observer_seat: getObserverParam()
     });
     renderSnapshot(snap);
   } catch (e) {
-    alert('规则编译或初始化失败: ' + e.message);
+    errBox.style.display = 'block';
+    errBox.textContent = '❌ 编译或初始化错误:\n' + e.message;
+    document.getElementById('studioDrawer').style.display = 'block';
   }
 }
 
@@ -631,9 +1448,11 @@ function randomSeedInit() {
   initEpisode(false);
 }
 
-function toggleJsonDrawer() {
-  const d = document.getElementById('jsonDrawer');
-  d.style.display = d.style.display === 'block' ? 'none' : 'block';
+function toggleStudioDrawer() {
+  const d = document.getElementById('studioDrawer');
+  const open = d.style.display !== 'block';
+  d.style.display = open ? 'block' : 'none';
+  document.getElementById('studioToggleBtn').classList.toggle('active-toggle', open);
 }
 
 async function changeObserver() {
@@ -652,8 +1471,38 @@ async function autoStep(count) {
 }
 
 async function undoStep() {
+  stopAutoPlay();
   const snap = await apiPost('/api/undo', { observer_seat: getObserverParam() });
   renderSnapshot(snap);
+}
+
+function stopAutoPlay() {
+  if (autoPlayTimer) {
+    clearInterval(autoPlayTimer);
+    autoPlayTimer = null;
+  }
+  const btn = document.getElementById('autoPlayBtn');
+  if (btn) {
+    btn.classList.remove('active-toggle');
+    btn.textContent = '⏯ 连播';
+  }
+}
+
+function toggleAutoPlay() {
+  if (autoPlayTimer) {
+    stopAutoPlay();
+    return;
+  }
+  const btn = document.getElementById('autoPlayBtn');
+  btn.classList.add('active-toggle');
+  btn.textContent = '⏸ 暂停';
+  autoPlayTimer = setInterval(async () => {
+    if (!latestSnap || latestSnap.observation.pending_mode === 'Terminal') {
+      stopAutoPlay();
+      return;
+    }
+    await autoStep(1);
+  }, 260);
 }
 
 async function resampleCheck() {
@@ -662,7 +1511,7 @@ async function resampleCheck() {
   const res = await apiPost('/api/resample', { seat: seat });
   const box = document.getElementById('resampleNotice');
   box.style.display = 'block';
-  box.textContent = `✅ 座位 ${seat} 隐牌重采样校验通过：锁定已知牌 ${res.locked_known_cards} 张，重分配未知牌 ${res.resampled_unknown_cards} 张，粒子守恒=${res.conservation_ok}，可行域零违例=${res.feasibility_respected}`;
+  box.textContent = `✅ 座位 ${seat} 信念采样校验通过：锁定已知牌 ${res.locked_known_cards} 张 · 重分配未知牌 ${res.resampled_unknown_cards} 张 · 粒子守恒=${res.conservation_ok} · 可行域零违例=${res.feasibility_respected}`;
 }
 
 async function runParseCards() {
@@ -670,15 +1519,15 @@ async function runParseCards() {
   const box = document.getElementById('parseResultBox');
   box.style.display = 'block';
   if (!txt) {
-    box.textContent = '请先输入牌面标签（空格分隔）';
+    box.textContent = '请先输入空格分隔的牌面标签';
     return;
   }
   const res = await apiPost('/api/parse_cards', { cards_text: txt });
   if (!res.parsed_candidates || res.parsed_candidates.length === 0) {
-    box.textContent = '❌ 当前规则下这组物理牌不构成任何合法牌型';
+    box.innerHTML = '<span style="color:var(--danger-text);font-weight:600;">❌ 当前规则下这组物理牌不构成任何合法子集牌型</span>';
   } else {
-    box.innerHTML = '✅ 合法反向识别候选（按压制优先级排序）：<br/>' +
-      res.parsed_candidates.map((c, i) => `<strong>[${i}]</strong> ${c}`).join('<br/>');
+    box.innerHTML = '<div style="color:var(--success-text);font-weight:600;margin-bottom:4px;">✅ 合法反向识别候选（按压制优先级排序）：</div>' +
+      res.parsed_candidates.map((c, i) => `<div class="mono"><strong>[${i}]</strong> ${escHtml(c)}</div>`).join('');
   }
 }
 
@@ -688,7 +1537,7 @@ async function runBenchmark() {
   btn.disabled = true;
   btn.textContent = '压测中...';
   const area = document.getElementById('benchResultArea');
-  area.innerHTML = '正在依次压测 CPU 1T、CPU 多核 SIMD、各硬件 GPU 与 CPU+GPU 同时异构执行...';
+  area.innerHTML = '正在依次压测 CPU 1T、多核 SIMD、硬件 GPU 与 CPU+GPU 同时异构调度...';
   try {
     const rep = await apiPost('/api/bench', { episodes: eps });
     const maxSps = Math.max(...rep.records.map(r => r.steps_per_sec), 1);
@@ -696,28 +1545,41 @@ async function runBenchmark() {
       const isWin = r.backend_label === rep.selected_optimal_backend;
       const pct = Math.max(2, Math.round((r.steps_per_sec / maxSps) * 100));
       const shares = r.device_shares.map(([n, c]) => `${n}: ${c}局`).join(' + ');
-      return `<div class="bench-bar-row ${isWin ? 'winner' : ''}">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <div><strong>${r.backend_label}</strong> ${isWin ? '<span class="badge ok">🏆 最优后端</span>' : ''}</div>
-          <div><strong>${(r.steps_per_sec / 1e6).toFixed(2)} M steps/s</strong>
+      return `<div class="bench-row ${isWin ? 'winner' : ''}">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+          <div><strong>${escHtml(r.backend_label)}</strong> ${isWin ? '<span class="badge ok">🏆 最优后端</span>' : ''}</div>
+          <div class="mono"><strong>${(r.steps_per_sec / 1e6).toFixed(2)} M steps/s</strong>
             <span style="color:var(--muted);margin-left:6px;">(${Math.round(r.episodes_per_sec).toLocaleString()} 局/s · ${r.elapsed_ms.toFixed(1)} ms)</span>
           </div>
         </div>
         <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
-        <div style="font-size:11px;color:var(--muted);margin-top:4px;">负载分担: ${shares}</div>
+        <div style="font-size:11px;color:var(--muted);margin-top:4px;">负载分担: ${escHtml(shares)}</div>
       </div>`;
     }).join('');
     area.innerHTML = `<div style="margin-bottom:6px;color:var(--text);">
-      规则: <strong>${rep.rule_title}</strong> | 自动锁定: <strong style="color:#56d364">${rep.selected_optimal_backend}</strong>
-      | 单核加速比: <strong>${rep.speedup_vs_single_core.toFixed(2)}x</strong>
+      规则: <strong>${escHtml(rep.rule_title)}</strong> · 自动择优: <strong style="color:var(--success-text)">${escHtml(rep.selected_optimal_backend)}</strong>
+      · 相对单核加速比: <strong class="mono">${rep.speedup_vs_single_core.toFixed(2)}x</strong>
     </div>${rows}`;
   } catch (e) {
-    area.innerHTML = '压测出错: ' + e.message;
+    area.innerHTML = `<span style="color:var(--danger-text)">压测出错: ${escHtml(e.message)}</span>`;
   } finally {
     btn.disabled = false;
     btn.textContent = '运行全设备压测';
   }
 }
+
+function copyTokensJson() {
+  if (!latestSnap || !latestSnap.model_tokens) return;
+  navigator.clipboard.writeText(JSON.stringify(latestSnap.model_tokens.sequence_tokens));
+}
+
+document.addEventListener('keydown', (ev) => {
+  const tag = (ev.target && ev.target.tagName) || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  if (ev.code === 'Space') { ev.preventDefault(); autoStep(1); }
+  else if (ev.key === 'z' || ev.key === 'Z') { ev.preventDefault(); undoStep(); }
+  else if (ev.key === 'r' || ev.key === 'R') { ev.preventDefault(); initEpisode(false); }
+});
 
 loadPresets();
 </script>

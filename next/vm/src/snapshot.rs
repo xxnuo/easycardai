@@ -10,12 +10,25 @@ use crate::simd_ops::FastRng;
 use crate::state::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ObservedCallFrame {
+    pub depth: u8,
+    pub return_pc: u8,
+    pub return_block_id: String,
+    pub saved_actor: u8,
+    pub restore_actor: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlayerObservation {
     pub observer_seat: Option<u8>,
     pub phase_idx: u8,
     pub block_id: String,
     pub pending_mode: PendingMode,
     pub current_seat: u8,
+    pub pivot_seat: u8,
+    pub consecutive_passes: u8,
+    pub frame_depth: u8,
+    pub frame_stack: Vec<ObservedCallFrame>,
     pub step_count: u16,
     pub redeal_count: u8,
     pub indicator_label: Option<String>,
@@ -38,21 +51,31 @@ pub struct PlayerObservation {
     pub mem_last_discard: MemPlaySlot,
     pub stock_remaining: u16,
     pub dead_pool_count: u16,
+    pub public_box_sites: u16,
     pub bonus_cards: Vec<ObservedCard>,
+    pub staging_cards: Vec<ObservedCard>,
     pub table_cards: Vec<ObservedCard>,
+    pub extra_global_boxes: Vec<(u8, u16, Vec<ObservedCard>)>,
     pub seats: Vec<SeatObservation>,
     pub unknown_type_pool: Vec<(u8, String, u8)>,
+    pub eff_ranks: Vec<i16>,
+    pub eff_groups: Vec<i16>,
+    pub wild_type_ids: Vec<u8>,
     pub conservation_ok: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ObservedCard {
     pub inst_idx: u16,
+    pub site_id: u16,
     pub known: bool,
     pub is_public_known_in_hand: bool,
     pub type_id: Option<u8>,
     pub label: String,
     pub suit: i16,
+    pub eff_group: i16,
+    pub eff_rank: i16,
+    pub score: i16,
     pub is_wild: bool,
     pub known_mask: u16,
     pub feasible_count: u32,
@@ -64,9 +87,13 @@ pub struct SeatObservation {
     pub team: u8,
     pub seat_regs: [i32; MAX_SEAT_REGS],
     pub eliminated: bool,
+    pub finished: bool,
+    pub finish_rank: Option<u8>,
     pub hand_count: u16,
+    pub seat_public_sites: u16,
     pub hand_cards: Vec<ObservedCard>,
     pub open_meld_cards: Vec<ObservedCard>,
+    pub seat_slot2_cards: Vec<ObservedCard>,
     pub feasible_union_mask_hex: String,
     pub deduced_eliminated_labels: Vec<String>,
 }
@@ -310,32 +337,57 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
 
     let project_zone = |zone_id: u8| -> Vec<ObservedCard> {
         let mut list = Vec::new();
+        let sites_cap = st.box_sites[zone_id as usize];
         for idx in 0..(st.num_cards as usize) {
             let inst = &st.instances[idx];
             if inst.zone_id != zone_id { continue; }
             let visible = observer_seat.is_none_or(|s| (inst.known_mask & (1u16 << s)) != 0);
             if visible {
-                let cdef = &rule.spec.cards[inst.type_id as usize];
+                let tid = inst.type_id as usize;
+                let cdef = &rule.spec.cards[tid];
                 list.push(ObservedCard {
-                    inst_idx: idx as u16, known: true, is_public_known_in_hand: inst.known_mask == pub_all,
-                    type_id: Some(inst.type_id), label: cdef.label.clone(), suit: cdef.group,
+                    inst_idx: idx as u16,
+                    site_id: inst.site_id,
+                    known: true,
+                    is_public_known_in_hand: inst.known_mask == pub_all,
+                    type_id: Some(inst.type_id),
+                    label: cdef.label.clone(),
+                    suit: cdef.group,
+                    eff_group: st.eff_group[tid],
+                    eff_rank: st.eff_rank[tid],
+                    score: cdef.score,
                     is_wild: (wild_mask & (1u128 << inst.type_id)) != 0,
-                    known_mask: inst.known_mask, feasible_count: inst.public_feasible.count_ones(),
+                    known_mask: inst.known_mask,
+                    feasible_count: inst.public_feasible.count_ones(),
                 });
             } else {
                 list.push(ObservedCard {
-                    inst_idx: idx as u16, known: false, is_public_known_in_hand: false,
-                    type_id: None, label: "🂠 ?".into(), suit: -1, is_wild: false,
-                    known_mask: inst.known_mask, feasible_count: inst.public_feasible.count_ones(),
+                    inst_idx: idx as u16,
+                    site_id: inst.site_id,
+                    known: false,
+                    is_public_known_in_hand: false,
+                    type_id: None,
+                    label: "🂠 ?".into(),
+                    suit: -1,
+                    eff_group: -1,
+                    eff_rank: -1,
+                    score: 0,
+                    is_wild: false,
+                    known_mask: inst.known_mask,
+                    feasible_count: inst.public_feasible.count_ones(),
                 });
             }
         }
-        list.sort_by(|a, b| match (a.type_id, b.type_id) {
-            (Some(ta), Some(tb)) => st.eff_rank[tb as usize].cmp(&st.eff_rank[ta as usize]).then_with(|| ta.cmp(&tb)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.inst_idx.cmp(&b.inst_idx),
-        });
+        if sites_cap > 1 || st.box_ordered[zone_id as usize] {
+            list.sort_by(|a, b| a.site_id.cmp(&b.site_id).then_with(|| a.inst_idx.cmp(&b.inst_idx)));
+        } else {
+            list.sort_by(|a, b| match (a.type_id, b.type_id) {
+                (Some(ta), Some(tb)) => st.eff_rank[tb as usize].cmp(&st.eff_rank[ta as usize]).then_with(|| ta.cmp(&tb)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.inst_idx.cmp(&b.inst_idx),
+            });
+        }
         list
     };
 
@@ -398,14 +450,27 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
                 }
             }
         }
+        let s2z = zone_seat_box(2, s);
+        let is_fin = (st.finished_mask & (1u16 << s)) != 0;
+        let fin_rank = is_fin.then(|| {
+            st.finish_order[..(st.finish_count as usize)]
+                .iter()
+                .position(|&fs| fs == s)
+                .map(|p| (p + 1) as u8)
+                .unwrap_or(1)
+        });
         seats.push(SeatObservation {
             seat: s,
             team: proj_team(s as usize),
             seat_regs: proj_sregs,
             eliminated: (st.eliminated_mask & (1u16 << s)) != 0,
+            finished: is_fin,
+            finish_rank: fin_rank,
             hand_count: st.zone_totals[hz as usize],
+            seat_public_sites: st.box_sites[mz as usize],
             hand_cards: project_zone(hz),
             open_meld_cards: project_zone(mz),
+            seat_slot2_cards: project_zone(s2z),
             feasible_union_mask_hex: format!("0x{:032x}", feas_union),
             deduced_eliminated_labels,
         });
@@ -428,9 +493,46 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
         }
     }
 
+    let frame_stack: Vec<ObservedCallFrame> = (0..(st.frame_depth as usize).min(MAX_CALL_FRAMES))
+        .map(|d| {
+            let f = st.frame_stack[d];
+            let ret_lbl = rule
+                .spec
+                .blocks
+                .get(f.return_pc as usize)
+                .map(|b| b.id.clone())
+                .unwrap_or_else(|| "HALT".into());
+            ObservedCallFrame {
+                depth: d as u8,
+                return_pc: f.return_pc,
+                return_block_id: ret_lbl,
+                saved_actor: f.saved_actor,
+                restore_actor: f.restore_actor,
+            }
+        })
+        .collect();
+
+    let mut extra_global_boxes = Vec::new();
+    for box_id in 6u8..=9u8 {
+        let zid = zone_global_box(box_id);
+        let sites_n = st.box_sites[zid as usize];
+        if st.zone_totals[zid as usize] > 0 || sites_n > 1 {
+            extra_global_boxes.push((box_id, sites_n, project_zone(zid)));
+        }
+    }
+
+    let eff_ranks = st.eff_rank[..rule.num_types].to_vec();
+    let eff_groups = st.eff_group[..rule.num_types].to_vec();
+    let wild_type_ids: Vec<u8> = (0..rule.num_types)
+        .filter(|&t| (wild_mask & (1u128 << t)) != 0)
+        .map(|t| t as u8)
+        .collect();
+
     PlayerObservation {
         observer_seat, phase_idx: st.block_pc, block_id, pending_mode: st.pending_mode,
-        current_seat: st.current_seat, step_count: st.step_count, redeal_count: st.redeal_count,
+        current_seat: st.current_seat, pivot_seat: st.pivot_seat,
+        consecutive_passes: st.consecutive_passes, frame_depth: st.frame_depth, frame_stack,
+        step_count: st.step_count, redeal_count: st.redeal_count,
         indicator_label, global_mult: st.money.global_mult, seat_mult: st.money.seat_mult[..n_usize].to_vec(),
         team_id: team_id_vec, money_balance: money_bal.clone(),
         money_entry_cap: st.money.entry_cap[..n_usize].to_vec(), money_net_delta: money_delta.clone(),
@@ -439,8 +541,13 @@ pub fn observe_state(rule: &CompiledRule, st: &VmState, observer_seat: Option<u8
         trick_points_acc: st.staging_score_acc, winner_team: st.winning_group, counters: proj_gregs,
         mem_last_play: st.mem_slots[MEM_ACTIVE_SUBSET], mem_last_discard: st.mem_slots[MEM_LAST_SINGLE],
         stock_remaining: st.source_end.saturating_sub(st.source_cursor),
-        dead_pool_count: st.zone_totals[ZONE_AUX1 as usize], bonus_cards: project_zone(ZONE_AUX0),
-        table_cards: project_zone(ZONE_PUBLIC), seats, unknown_type_pool,
+        dead_pool_count: st.zone_totals[ZONE_AUX1 as usize],
+        public_box_sites: st.box_sites[ZONE_PUBLIC as usize],
+        bonus_cards: project_zone(ZONE_AUX0),
+        staging_cards: project_zone(ZONE_STAGING),
+        table_cards: project_zone(ZONE_PUBLIC),
+        extra_global_boxes,
+        seats, unknown_type_pool, eff_ranks, eff_groups, wild_type_ids,
         conservation_ok: st.verify_conservation(&rule.expected_type_counts),
     }
 }

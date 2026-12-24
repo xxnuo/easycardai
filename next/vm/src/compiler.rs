@@ -36,15 +36,34 @@ pub struct CompiledRule {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompiledBlockInfo {
+    pub pc: u8,
+    pub id: String,
+    pub kind_tag: String,
+    pub vpu_tag: Option<String>,
+    pub primary_next: Option<u8>,
+    pub alt_next: Option<u8>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuleCompileReport {
     pub title: String,
     pub num_seats: u8,
     pub num_types: usize,
     pub total_cards: u16,
+    pub num_blocks: usize,
+    pub gpu_compatible: bool,
+    pub dyn_attr_regs_mask: u16,
+    pub partition_mode: String,
+    pub max_steps_guard: u16,
     pub canonical_token_len: usize,
     pub lowered_ir_ops: Vec<String>,
     pub money_mode_summary: String,
     pub rule_probe: [f32; 16],
+    pub box_decls: Vec<BoxDecl>,
+    pub cards_rom: Vec<CardDef>,
+    pub blocks_summary: Vec<CompiledBlockInfo>,
 }
 
 impl CompiledRule {
@@ -856,15 +875,94 @@ impl CompiledRule {
             )
         };
 
+        let blocks_summary = self
+            .spec
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(pc, blk)| {
+                let (e0, e1) = self.block_edges[pc];
+                let primary_next = (e0 != BLOCK_HALT).then_some(e0);
+                let alt_next = (e1 != BLOCK_HALT).then_some(e1);
+                let (kind_tag, vpu_tag, summary) = match &blk.kind {
+                    BlockKind::GuardJump { cond, .. } => (
+                        "GuardJump".to_string(),
+                        None,
+                        format!("{:?}", cond),
+                    ),
+                    BlockKind::KeeperOp { op, .. } => (
+                        "KeeperOp".to_string(),
+                        None,
+                        format!("{:?}", op),
+                    ),
+                    BlockKind::RandomOp { op, .. } => (
+                        "RandomOp".to_string(),
+                        None,
+                        format!("{:?}", op),
+                    ),
+                    BlockKind::PlayerSelect { mode, .. } => (
+                        "PlayerSelect".to_string(),
+                        None,
+                        format!("{:?}", mode),
+                    ),
+                    BlockKind::CallSub { target_block, return_block, .. } => (
+                        "CallSub".to_string(),
+                        None,
+                        format!("call @{} (ret @{})", target_block, return_block),
+                    ),
+                    BlockKind::RetSub { fallback_block } => (
+                        "RetSub".to_string(),
+                        None,
+                        if fallback_block.is_empty() {
+                            "ret (halt on empty)".to_string()
+                        } else {
+                            format!("ret (fallback @{})", fallback_block)
+                        },
+                    ),
+                    BlockKind::PlayerYield { schedule, domain, .. } => {
+                        let vpu = match domain {
+                            YieldDomain::VpuSubsetCompare { .. } => Some("VpuSubsetCompare".to_string()),
+                            YieldDomain::VpuPartitionTurn { .. } => Some("VpuPartitionTurn".to_string()),
+                            YieldDomain::VpuPartitionClaim { .. } => Some("VpuPartitionClaim".to_string()),
+                            YieldDomain::VpuGroupTrickPlay { .. } => Some("VpuGroupTrickPlay".to_string()),
+                            _ => None,
+                        };
+                        (
+                            "PlayerYield".to_string(),
+                            vpu,
+                            format!("{:?} | {:?}", schedule, domain),
+                        )
+                    }
+                };
+                CompiledBlockInfo {
+                    pc: pc as u8,
+                    id: blk.id.clone(),
+                    kind_tag,
+                    vpu_tag,
+                    primary_next,
+                    alt_next,
+                    summary,
+                }
+            })
+            .collect();
+
         RuleCompileReport {
             title: self.spec.title.clone(),
             num_seats: self.spec.num_seats,
             num_types: self.num_types,
             total_cards: self.total_cards,
+            num_blocks: self.spec.blocks.len(),
+            gpu_compatible: self.gpu_compatible,
+            dyn_attr_regs_mask: self.dyn_attr_regs_mask,
+            partition_mode: format!("{:?}", self.spec.partition_mode),
+            max_steps_guard: self.spec.max_steps_guard,
             canonical_token_len: self.canonical_ir_tokens.len(),
             lowered_ir_ops,
             money_mode_summary,
             rule_probe: self.rule_probe,
+            box_decls: self.spec.setup.boxes.clone(),
+            cards_rom: self.spec.cards.clone(),
+            blocks_summary,
         }
     }
 }
